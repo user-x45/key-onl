@@ -139,19 +139,21 @@ export class FriendRoom {
     this.guest = null;
     this.expiresAt = null;
     this.closed = false;
+    this.matched = false;
     this.code = null;
     this.state.blockConcurrencyWhile(async () => {
       const stored = await this.state.storage.get("room");
       if(stored){
         this.expiresAt = stored.expiresAt;
         this.closed = stored.closed;
+        this.matched = stored.matched === true;
         this.code = stored.code || null;
       }
     });
   }
 
   async persist(){
-    await this.state.storage.put("room", { expiresAt: this.expiresAt, closed: this.closed, code: this.code });
+    await this.state.storage.put("room", { expiresAt: this.expiresAt, closed: this.closed, matched: this.matched, code: this.code });
   }
 
   async registerCode(mode, level){
@@ -214,6 +216,24 @@ export class FriendRoom {
       return new Response("bad request", { status: 400 });
     }
 
+    if(url.searchParams.get("leave") === "1"){
+      const leaveRole = url.searchParams.get("role");
+      if(this.matched && !this.closed && (leaveRole === "host" || leaveRole === "guest")){
+        const other = leaveRole === "host" ? this.guest : this.host;
+        this.closed = true;
+        await this.persist();
+        await this.unregisterCode();
+        if(other){
+          try{
+            other.ws.send(JSON.stringify({ type: "left" }));
+            other.ws.close(1000, "left");
+          }catch(e){}
+        }
+        this.host = null;
+        this.guest = null;
+      }
+      return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
+    }
     if(request.headers.get("Upgrade") !== "websocket"){
       return new Response("expected websocket", { status: 426 });
     }
@@ -276,8 +296,10 @@ export class FriendRoom {
     const guest = this.guest;
     this.host = null;
     this.guest = null;
-    this.closed = true;
+    this.matched = true;
+    this.expiresAt = Date.now() + FRIEND_ROOM_TTL_MS;
     await this.persist();
+    await this.state.storage.setAlarm(this.expiresAt);
     await this.unregisterCode();
     const matchId = crypto.randomUUID();
     try{
