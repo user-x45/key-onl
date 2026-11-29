@@ -1817,6 +1817,7 @@ async function handlePlayLog(request, env){
 
 const PRESENCE_ACTIVITIES = ["idle", "solo", "online", "friend", "matching"];
 const PRESENCE_PAGES = ["main", "event", "school"];
+const PRESENCE_MODES = [...RANKING_MODES, "longtext"];
 const PRESENCE_MAX_CLIENTS = 2000;
 const PRESENCE_MAX_ADMINS = 10;
 const PRESENCE_ADMIN_RECHECK_MS = 60000;
@@ -1894,7 +1895,7 @@ export class Presence {
     if(!msg || msg.type !== "state") return;
     const activity = PRESENCE_ACTIVITIES.includes(msg.activity) ? msg.activity : "idle";
     const active = activity !== "idle";
-    const mode = active && RANKING_MODES.includes(msg.mode) ? msg.mode : "";
+    const mode = active && PRESENCE_MODES.includes(msg.mode) ? msg.mode : "";
     const level = active && RANKING_LEVELS.includes(msg.level) ? msg.level : "";
     const name = sanitizeRankingName(msg.name);
     const page = PRESENCE_PAGES.includes(msg.page) ? msg.page : "main";
