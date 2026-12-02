@@ -62,6 +62,8 @@ function sanitizeAvatar(raw){
 
 const TITLE_COUNT = 64;
 const KEY_STATS_PAIR_MAX = 150;
+const TITLE_COUNTER_MAX = 100;
+const TITLE_COUNTER_CAP = 100000000;
 
 function sanitizeTitleId(raw){
   if(typeof raw !== "string" && typeof raw !== "number") return "";
@@ -1407,7 +1409,7 @@ export class UserAuth {
       if(!user){
         return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
       }
-      const prev = user.titles || { owned: [0], selected: 0, plays: 0 };
+      const prev = user.titles || { owned: [0], selected: 0, counts: {} };
       const owned = new Set(Array.isArray(prev.owned) ? prev.owned : [0]);
       owned.add(0);
       if(Array.isArray(body.ids)){
@@ -1422,8 +1424,21 @@ export class UserAuth {
         if(sel !== "" && owned.has(Number(sel))) selected = Number(sel);
       }
       if(!owned.has(selected)) selected = 0;
-      const plays = Math.min(1000000, Math.max(Math.round(Number(prev.plays)) || 0, Math.round(Number(body.plays)) || 0));
-      user.titles = { owned: [...owned].sort((a, b) => a - b), selected, plays };
+      const counts = {};
+      const mergeCounts = (src) => {
+        if(!src || typeof src !== "object") return;
+        for(const key of Object.keys(src).slice(0, TITLE_COUNTER_MAX)){
+          if(!/^[a-z0-9_]{1,40}$/.test(key)) continue;
+          const v = Math.round(Number(src[key]));
+          if(!Number.isFinite(v) || v <= 0) continue;
+          if(!(key in counts) && Object.keys(counts).length >= TITLE_COUNTER_MAX) continue;
+          counts[key] = Math.min(TITLE_COUNTER_CAP, Math.max(counts[key] || 0, v));
+        }
+      };
+      mergeCounts(prev.counts);
+      if(!counts.plays && Number(prev.plays) > 0) counts.plays = Math.min(TITLE_COUNTER_CAP, Math.round(Number(prev.plays)));
+      mergeCounts(body.counts);
+      user.titles = { owned: [...owned].sort((a, b) => a - b), selected, counts };
       await this.state.storage.put("users", this.users);
       return new Response(JSON.stringify({ ok: true, titles: user.titles }), { headers: corsHeaders() });
     }
@@ -1851,7 +1866,7 @@ async function handleAuth(request, env){
     const res = await authStub.fetch(new Request("https://internal/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "syncTitles", token: body.token, ids: body.ids, selected: body.selected, plays: body.plays })
+      body: JSON.stringify({ action: "syncTitles", token: body.token, ids: body.ids, selected: body.selected, counts: body.counts })
     }));
     return new Response(await res.text(), { headers: corsHeaders() });
   }
