@@ -748,7 +748,7 @@ function normalizePeriod(raw){
   return RANKING_PERIODS.includes(raw) ? raw : "total";
 }
 
-function insertRankingScore(list, score, name, avatar){
+function insertRankingScore(list, score, name){
   const existingIndex = list.findIndex(s => s.score === score && s.name === name);
   if(existingIndex !== -1){
     return { list, rank: existingIndex < RANKING_MAX ? existingIndex + 1 : null, changed: false };
@@ -759,7 +759,7 @@ function insertRankingScore(list, score, name, avatar){
     return { list, rank: null, changed: false };
   }
   const next = list.slice();
-  next.splice(pos, 0, avatar ? { score, name, avatar } : { score, name });
+  next.splice(pos, 0, { score, name });
   return { list: next.slice(0, RANKING_MAX), rank: pos + 1, changed: true };
 }
 
@@ -815,10 +815,10 @@ export class Ranking {
     return (await this.state.storage.get(key)) || [];
   }
 
-  async addPeriodScore(period, score, name, avatar){
+  async addPeriodScore(period, score, name){
     const key = this.periodStorageKey(period);
     const current = (await this.state.storage.get(key)) || [];
-    const out = insertRankingScore(current, score, name, avatar);
+    const out = insertRankingScore(current, score, name);
     if(out.changed){
       await this.state.storage.put(key, out.list);
     }
@@ -921,8 +921,7 @@ export class Ranking {
         let pos = 0;
         while(pos < others.length && others[pos].score > score) pos++;
         if(pos < RANKING_MAX){
-          const monthAvatar = sanitizeAvatar(body.avatar) || session.avatar || "";
-          others.splice(pos, 0, monthAvatar ? { score, name: session.name, sub: session.sub, avatar: monthAvatar } : { score, name: session.name, sub: session.sub });
+          others.splice(pos, 0, { score, name: session.name, sub: session.sub });
           monthScores = others.slice(0, RANKING_MAX);
           monthRank = pos + 1;
           await this.state.storage.put(monthKey, monthScores);
@@ -935,8 +934,7 @@ export class Ranking {
     const nameCheck = await checkNameAllowed(this.env, name);
     if(!nameCheck.ok && nameCheck.error === "name_blocked") name = "GUEST";
 
-    const avatar = sanitizeAvatar(body.avatar);
-    const totalOut = insertRankingScore(this.scores, score, name, avatar);
+    const totalOut = insertRankingScore(this.scores, score, name);
     this.scores = totalOut.list;
     if(totalOut.changed){
       await this.state.storage.put("scores", this.scores);
@@ -944,9 +942,9 @@ export class Ranking {
     const rank = totalOut.rank;
 
     await this.prunePeriodKeys();
-    const week = await this.addPeriodScore("week", score, name, avatar);
-    const month = await this.addPeriodScore("month", score, name, avatar);
-    const today = isTodayRankingActive() ? await this.addPeriodScore("today", score, name, avatar) : null;
+    const week = await this.addPeriodScore("week", score, name);
+    const month = await this.addPeriodScore("month", score, name);
+    const today = isTodayRankingActive() ? await this.addPeriodScore("today", score, name) : null;
 
     return this.jsonResponse({
       rank,
@@ -1225,7 +1223,7 @@ export class UserAuth {
       if(!user){
         return new Response(JSON.stringify({ valid: false }), { headers: corsHeaders() });
       }
-      return new Response(JSON.stringify({ valid: true, sub: entry.sub, name: user.name, avatar: user.avatar || "" }), { headers: corsHeaders() });
+      return new Response(JSON.stringify({ valid: true, sub: entry.sub, name: user.name }), { headers: corsHeaders() });
     }
 
     if(body.action === "verify"){
@@ -3045,7 +3043,6 @@ async function route(request, env){
         const forwardBody = {
           score: body.score,
           name: body.name,
-          avatar: body.avatar,
           token: body.token,
           playToken: body.playToken,
           correct: body.correct,
