@@ -44,7 +44,7 @@ const LOBBY_SEARCH_MS = 70000;
 
 const MATCH_MAX_MESSAGE_LENGTH = 256;
 
-const AVATAR_LIMITS = [3, 6, 8, 8, 6, 4, 6, 3, 10, 4, 6];
+const AVATAR_LIMITS = [3, 6, 10, 11, 8, 4, 7, 5, 13, 8, 10];
 
 function sanitizeAvatar(raw){
   if(typeof raw !== "string" || raw.length > 40) return "";
