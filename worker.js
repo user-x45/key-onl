@@ -60,6 +60,17 @@ function sanitizeAvatar(raw){
   return out.join(".");
 }
 
+const TITLE_COUNT = 64;
+const KEY_STATS_PAIR_MAX = 150;
+
+function sanitizeTitleId(raw){
+  if(typeof raw !== "string" && typeof raw !== "number") return "";
+  const text = String(raw);
+  if(!/^[0-9]{1,3}$/.test(text)) return "";
+  const n = Number(text);
+  return n < TITLE_COUNT ? String(n) : "";
+}
+
 function isValidModeLevel(mode, level){
   return RANKING_MODES.includes(mode) && RANKING_LEVELS.includes(level);
 }
@@ -100,29 +111,30 @@ export class Lobby {
     }
     const name = String(url.searchParams.get("name") || "GUEST").trim().slice(0, 6) || "GUEST";
     const avatar = sanitizeAvatar(url.searchParams.get("avatar"));
+    const title = sanitizeTitleId(url.searchParams.get("title"));
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
-    this.handleSocket(server, mode, level, name, avatar);
+    this.handleSocket(server, mode, level, name, avatar, title);
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  handleSocket(ws, mode, level, name, avatar){
+  handleSocket(ws, mode, level, name, avatar, title){
     if(this.waiting){
       const partner = this.waiting;
       this.waiting = null;
       clearTimeout(partner.timeoutId);
       const matchId = crypto.randomUUID();
       try{
-        partner.ws.send(JSON.stringify({ type: "matched", matchId, role: "p1", opponentName: name, opponentAvatar: avatar }));
+        partner.ws.send(JSON.stringify({ type: "matched", matchId, role: "p1", opponentName: name, opponentAvatar: avatar, opponentTitle: title }));
         partner.ws.close(1000, "matched");
       }catch(e){}
-      ws.send(JSON.stringify({ type: "matched", matchId, role: "p2", opponentName: partner.name, opponentAvatar: partner.avatar }));
+      ws.send(JSON.stringify({ type: "matched", matchId, role: "p2", opponentName: partner.name, opponentAvatar: partner.avatar, opponentTitle: partner.title }));
       ws.close(1000, "matched");
       return;
     }
 
-    const entry = { ws, mode, level, name, avatar, timeoutId: null };
+    const entry = { ws, mode, level, name, avatar, title, timeoutId: null };
     entry.timeoutId = setTimeout(() => {
       if(this.waiting === entry){
         this.waiting = null;
@@ -282,21 +294,22 @@ export class FriendRoom {
 
     const name = String(url.searchParams.get("name") || "GUEST").trim().slice(0, 6) || "GUEST";
     const avatar = sanitizeAvatar(url.searchParams.get("avatar"));
+    const title = sanitizeTitleId(url.searchParams.get("title"));
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
-    this.handleSocket(server, role, mode, level, name, avatar);
+    this.handleSocket(server, role, mode, level, name, avatar, title);
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  handleSocket(ws, role, mode, level, name, avatar){
+  handleSocket(ws, role, mode, level, name, avatar, title){
     if(this[role]){
       try{
         this[role].ws.close(1000, "replaced");
       }catch(e){}
     }
 
-    const entry = { ws, mode, level, name, avatar };
+    const entry = { ws, mode, level, name, avatar, title };
     this[role] = entry;
 
     ws.addEventListener("close", () => {
@@ -321,11 +334,11 @@ export class FriendRoom {
     await this.unregisterCode();
     const matchId = crypto.randomUUID();
     try{
-      host.ws.send(JSON.stringify({ type: "matched", matchId, role: "p1", opponentName: guest.name, opponentAvatar: guest.avatar, mode: host.mode, level: host.level }));
+      host.ws.send(JSON.stringify({ type: "matched", matchId, role: "p1", opponentName: guest.name, opponentAvatar: guest.avatar, opponentTitle: guest.title, mode: host.mode, level: host.level }));
       host.ws.close(1000, "matched");
     }catch(e){}
     try{
-      guest.ws.send(JSON.stringify({ type: "matched", matchId, role: "p2", opponentName: host.name, opponentAvatar: host.avatar, mode: host.mode, level: host.level }));
+      guest.ws.send(JSON.stringify({ type: "matched", matchId, role: "p2", opponentName: host.name, opponentAvatar: host.avatar, opponentTitle: host.title, mode: host.mode, level: host.level }));
       guest.ws.close(1000, "matched");
     }catch(e){}
   }
@@ -1192,7 +1205,7 @@ export class UserAuth {
         const token = crypto.randomUUID();
         this.sessions[token] = { sub, expires: Date.now() + LOGIN_SESSION_TTL_MS };
         await this.state.storage.put("sessions", this.sessions);
-        return new Response(JSON.stringify({ isNewUser: false, token, name: existing.name, inputMode: existing.inputMode || null, displaySettings: existing.displaySettings || null, avatar: existing.avatar || null }), { headers: corsHeaders() });
+        return new Response(JSON.stringify({ isNewUser: false, token, name: existing.name, inputMode: existing.inputMode || null, displaySettings: existing.displaySettings || null, avatar: existing.avatar || null, titles: existing.titles || null }), { headers: corsHeaders() });
       }
       const pendingToken = crypto.randomUUID();
       this.pending[pendingToken] = { sub, expires: Date.now() + PENDING_TOKEN_TTL_MS };
@@ -1235,7 +1248,7 @@ export class UserAuth {
       if(!user){
         return new Response(JSON.stringify({ valid: false }), { headers: corsHeaders() });
       }
-      return new Response(JSON.stringify({ valid: true, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null }), { headers: corsHeaders() });
+      return new Response(JSON.stringify({ valid: true, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null, titles: user.titles || null }), { headers: corsHeaders() });
     }
 
     if(body.action === "getHighScores"){
@@ -1383,6 +1396,81 @@ export class UserAuth {
         return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
       }
       return new Response(JSON.stringify({ playRecords: user.playRecords || [] }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "syncTitles"){
+      const entry = this.sessions[body.token];
+      if(!entry || entry.expires < Date.now()){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const user = this.users[entry.sub];
+      if(!user){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const prev = user.titles || { owned: [0], selected: 0, plays: 0 };
+      const owned = new Set(Array.isArray(prev.owned) ? prev.owned : [0]);
+      owned.add(0);
+      if(Array.isArray(body.ids)){
+        for(const raw of body.ids.slice(0, TITLE_COUNT)){
+          const id = sanitizeTitleId(raw);
+          if(id !== "") owned.add(Number(id));
+        }
+      }
+      let selected = Number.isInteger(prev.selected) ? prev.selected : 0;
+      if(body.selected !== undefined && body.selected !== null){
+        const sel = sanitizeTitleId(body.selected);
+        if(sel !== "" && owned.has(Number(sel))) selected = Number(sel);
+      }
+      if(!owned.has(selected)) selected = 0;
+      const plays = Math.min(1000000, Math.max(Math.round(Number(prev.plays)) || 0, Math.round(Number(body.plays)) || 0));
+      user.titles = { owned: [...owned].sort((a, b) => a - b), selected, plays };
+      await this.state.storage.put("users", this.users);
+      return new Response(JSON.stringify({ ok: true, titles: user.titles }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "keyStats"){
+      const entry = this.sessions[body.token];
+      if(!entry || entry.expires < Date.now()){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const user = this.users[entry.sub];
+      if(!user){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const cur = user.keyStats && typeof user.keyStats === "object" ? user.keyStats : {};
+      if(!cur.k || typeof cur.k !== "object") cur.k = {};
+      if(!cur.p || typeof cur.p !== "object") cur.p = {};
+      const delta = body.delta;
+      if(delta && typeof delta === "object"){
+        const dk = delta.k && typeof delta.k === "object" ? delta.k : {};
+        for(const key of Object.keys(dk).slice(0, 40)){
+          if(!/^[a-z-]$/.test(key)) continue;
+          const v = dk[key];
+          if(!v || typeof v !== "object") continue;
+          const n = Math.min(5000, Math.max(0, Math.round(Number(v.n)) || 0));
+          const m = Math.min(n, Math.max(0, Math.round(Number(v.m)) || 0));
+          if(n === 0) continue;
+          const base = cur.k[key] || { n: 0, m: 0 };
+          cur.k[key] = { n: Math.min(1000000000, base.n + n), m: Math.min(1000000000, base.m + m) };
+        }
+        const dp = delta.p && typeof delta.p === "object" ? delta.p : {};
+        for(const key of Object.keys(dp).slice(0, 200)){
+          if(!/^[a-z-]>[a-z-]$/.test(key)) continue;
+          const c = Math.min(5000, Math.max(0, Math.round(Number(dp[key])) || 0));
+          if(c === 0) continue;
+          cur.p[key] = Math.min(1000000000, (cur.p[key] || 0) + c);
+        }
+        const pairKeys = Object.keys(cur.p);
+        if(pairKeys.length > KEY_STATS_PAIR_MAX){
+          pairKeys.sort((a, b) => cur.p[b] - cur.p[a]);
+          const kept = {};
+          for(const key of pairKeys.slice(0, KEY_STATS_PAIR_MAX)) kept[key] = cur.p[key];
+          cur.p = kept;
+        }
+        user.keyStats = cur;
+        await this.state.storage.put("users", this.users);
+      }
+      return new Response(JSON.stringify({ ok: true, keyStats: cur }), { headers: corsHeaders() });
     }
 
     if(body.action === "logout"){
@@ -1755,6 +1843,24 @@ async function handleAuth(request, env){
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "getPlayRecords", token: body.token })
+    }));
+    return new Response(await res.text(), { headers: corsHeaders() });
+  }
+
+  if(body.action === "syncTitles"){
+    const res = await authStub.fetch(new Request("https://internal/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "syncTitles", token: body.token, ids: body.ids, selected: body.selected, plays: body.plays })
+    }));
+    return new Response(await res.text(), { headers: corsHeaders() });
+  }
+
+  if(body.action === "keyStats"){
+    const res = await authStub.fetch(new Request("https://internal/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "keyStats", token: body.token, delta: body.delta })
     }));
     return new Response(await res.text(), { headers: corsHeaders() });
   }
