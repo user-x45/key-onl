@@ -1144,6 +1144,50 @@ const PENDING_TOKEN_TTL_MS = 10 * 60 * 1000;
 
 const PLAY_RECORD_MAX = 20;
 
+const USER_ID_RE = /^[a-z0-9_]{4,16}$/;
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_MAX_LENGTH = 64;
+const PASSWORD_PBKDF2_ITERATIONS = 100000;
+const LOGIN_MAX_PER_ID = 8;
+const LOGIN_MAX_PER_IP = 20;
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const REGISTER_MAX_PER_IP = 10;
+const REGISTER_WINDOW_MS = 60 * 60 * 1000;
+const LIMIT_RETENTION_MS = 60 * 60 * 1000;
+
+function isValidUserId(id){
+  return typeof id === "string" && USER_ID_RE.test(id);
+}
+
+function isValidPassword(password){
+  if(typeof password !== "string") return false;
+  if(password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) return false;
+  if(!/^[\x21-\x7e]+$/.test(password)) return false;
+  let kinds = 0;
+  if(/[A-Z]/.test(password)) kinds++;
+  if(/[a-z]/.test(password)) kinds++;
+  if(/[0-9]/.test(password)) kinds++;
+  return kinds >= 2;
+}
+
+async function derivePasswordHash(password, salt){
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: PASSWORD_PBKDF2_ITERATIONS }, key, 256);
+  return new Uint8Array(bits);
+}
+
+async function createPasswordRecord(password){
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await derivePasswordHash(password, salt);
+  return { salt: b64urlEncode(salt), hash: b64urlEncode(hash) };
+}
+
+async function passwordMatches(password, record){
+  const hash = await derivePasswordHash(password, b64urlDecode(record.salt));
+  return bytesEqual(hash, b64urlDecode(record.hash));
+}
+
 export class UserAuth {
   constructor(state, env){
     this.state = state;
@@ -1151,14 +1195,39 @@ export class UserAuth {
     this.users = null;
     this.sessions = null;
     this.pending = null;
+    this.limits = null;
   }
 
   async load(){
-    if(this.users && this.sessions && this.pending) return;
-    const stored = await this.state.storage.get(["users", "sessions", "pending"]);
+    if(this.users && this.sessions && this.pending && this.limits) return;
+    const stored = await this.state.storage.get(["users", "sessions", "pending", "limits"]);
     this.users = stored.get("users") || {};
     this.sessions = stored.get("sessions") || {};
     this.pending = stored.get("pending") || {};
+    this.limits = stored.get("limits") || {};
+  }
+
+  lockRemainingSeconds(key){
+    const entry = this.limits[key];
+    if(!entry || !entry.lockUntil || entry.lockUntil <= Date.now()) return 0;
+    return Math.ceil((entry.lockUntil - Date.now()) / 1000);
+  }
+
+  recordHit(key, max, windowMs){
+    const now = Date.now();
+    let entry = this.limits[key];
+    if(!entry || (now - entry.firstAt > windowMs && !(entry.lockUntil > now))){
+      entry = { count: 0, firstAt: now, lockUntil: 0 };
+    }
+    entry.count += 1;
+    if(entry.count >= max) entry.lockUntil = now + LOGIN_LOCK_MS;
+    this.limits[key] = entry;
+  }
+
+  issueSession(sub){
+    const token = crypto.randomUUID();
+    this.sessions[token] = { sub, expires: Date.now() + LOGIN_SESSION_TTL_MS };
+    return token;
   }
 
   pruneExpired(){
@@ -1168,6 +1237,10 @@ export class UserAuth {
     }
     for(const token of Object.keys(this.pending)){
       if(this.pending[token].expires < now) delete this.pending[token];
+    }
+    for(const key of Object.keys(this.limits)){
+      const entry = this.limits[key];
+      if(!(entry.lockUntil > now) && now - entry.firstAt > LIMIT_RETENTION_MS) delete this.limits[key];
     }
   }
 
@@ -1215,6 +1288,67 @@ export class UserAuth {
       return new Response(JSON.stringify({ isNewUser: true, pendingToken }), { headers: corsHeaders() });
     }
 
+    if(body.action === "idRegisterStart"){
+      const { id, password } = body;
+      const ip = String(body.ip || "unknown").slice(0, 64);
+      const regKey = `register-ip:${ip}`;
+      const locked = this.lockRemainingSeconds(regKey);
+      if(locked > 0){
+        return new Response(JSON.stringify({ error: "locked", retryAfterSeconds: locked }), { status: 429, headers: corsHeaders() });
+      }
+      if(!isValidUserId(id)){
+        return new Response(JSON.stringify({ error: "invalid_id" }), { status: 400, headers: corsHeaders() });
+      }
+      if(!isValidPassword(password)){
+        return new Response(JSON.stringify({ error: "invalid_password" }), { status: 400, headers: corsHeaders() });
+      }
+      this.recordHit(regKey, REGISTER_MAX_PER_IP, REGISTER_WINDOW_MS);
+      await this.state.storage.put("limits", this.limits);
+      const sub = `id:${id}`;
+      if(this.users[sub]){
+        return new Response(JSON.stringify({ error: "id_taken" }), { status: 409, headers: corsHeaders() });
+      }
+      const record = await createPasswordRecord(password);
+      const pendingToken = crypto.randomUUID();
+      this.pending[pendingToken] = { sub, salt: record.salt, hash: record.hash, expires: Date.now() + PENDING_TOKEN_TTL_MS };
+      await this.state.storage.put("pending", this.pending);
+      return new Response(JSON.stringify({ pendingToken }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "idLogin"){
+      const { id, password } = body;
+      const ip = String(body.ip || "unknown").slice(0, 64);
+      const idKey = `login-id:${isValidUserId(id) ? id : "invalid"}`;
+      const ipKey = `login-ip:${ip}`;
+      const locked = Math.max(this.lockRemainingSeconds(idKey), this.lockRemainingSeconds(ipKey));
+      if(locked > 0){
+        return new Response(JSON.stringify({ error: "locked", retryAfterSeconds: locked }), { status: 429, headers: corsHeaders() });
+      }
+      const sub = isValidUserId(id) ? `id:${id}` : "";
+      const user = sub ? this.users[sub] : null;
+      let ok = false;
+      if(typeof password === "string" && password.length <= PASSWORD_MAX_LENGTH){
+        if(user && user.passHash && user.passSalt){
+          ok = await passwordMatches(password, { salt: user.passSalt, hash: user.passHash });
+        } else {
+          await derivePasswordHash(password, new Uint8Array(16));
+        }
+      }
+      if(!ok){
+        this.recordHit(idKey, LOGIN_MAX_PER_ID, LOGIN_WINDOW_MS);
+        this.recordHit(ipKey, LOGIN_MAX_PER_IP, LOGIN_WINDOW_MS);
+        await this.state.storage.put("limits", this.limits);
+        return new Response(JSON.stringify({ error: "invalid_credentials" }), { status: 401, headers: corsHeaders() });
+      }
+      if(this.limits[idKey]){
+        delete this.limits[idKey];
+        await this.state.storage.put("limits", this.limits);
+      }
+      const token = this.issueSession(sub);
+      await this.state.storage.put("sessions", this.sessions);
+      return new Response(JSON.stringify({ isNewUser: false, token, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null, titles: user.titles || null }), { headers: corsHeaders() });
+    }
+
     if(body.action === "register"){
       const { pendingToken, name } = body;
       const entry = this.pending[pendingToken];
@@ -1222,7 +1356,17 @@ export class UserAuth {
         return new Response(JSON.stringify({ error: "invalid pending token" }), { status: 400, headers: corsHeaders() });
       }
       const cleanName = (name || "").trim().slice(0, 6) || "GUEST";
-      this.users[entry.sub] = { name: cleanName, highScores: {} };
+      const newUser = { name: cleanName, highScores: {} };
+      if(entry.hash){
+        if(this.users[entry.sub]){
+          delete this.pending[pendingToken];
+          await this.state.storage.put("pending", this.pending);
+          return new Response(JSON.stringify({ error: "id_taken" }), { status: 409, headers: corsHeaders() });
+        }
+        newUser.passSalt = entry.salt;
+        newUser.passHash = entry.hash;
+      }
+      this.users[entry.sub] = newUser;
       delete this.pending[pendingToken];
       const token = crypto.randomUUID();
       this.sessions[token] = { sub: entry.sub, expires: Date.now() + LOGIN_SESSION_TTL_MS };
@@ -1762,6 +1906,16 @@ async function handleAuth(request, env){
     return new Response(await res.text(), { headers: corsHeaders() });
   }
 
+  if(body.action === "idRegisterStart" || body.action === "idLogin"){
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const res = await authStub.fetch(new Request("https://internal/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: body.action, id: body.id, password: body.password, ip })
+    }));
+    return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
+  }
+
   if(body.action === "checkName"){
     const rejected = await rejectIfNameNotAllowed(env, body.name);
     if(rejected) return rejected;
@@ -1776,7 +1930,7 @@ async function handleAuth(request, env){
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "register", pendingToken: body.pendingToken, name: body.name })
     }));
-    return new Response(await res.text(), { headers: corsHeaders() });
+    return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
   }
 
   if(body.action === "verify"){
