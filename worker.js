@@ -588,40 +588,6 @@ export class Match {
   }
 }
 
-const PLAY_DURATION_SECONDS = 100;
-const PLAY_MIN_ELAPSED_MS = 98000;
-const PLAY_TOKEN_TTL_MS = 15 * 60 * 1000;
-const PLAY_TOKEN_MAX_ACTIVE = 1000;
-const PLAY_TOKEN_RE = /^[0-9]{13}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const HUMAN_MAX_CHARS_PER_MINUTE = 600;
-const HUMAN_MAX_WORDS_PER_SECOND = 3.5;
-const HUMAN_MAX_CHARS = Math.floor(HUMAN_MAX_CHARS_PER_MINUTE * PLAY_DURATION_SECONDS / 60);
-const HUMAN_MAX_WORDS = Math.floor(HUMAN_MAX_WORDS_PER_SECOND * PLAY_DURATION_SECONDS);
-const HUMAN_MAX_SCORE = HUMAN_MAX_WORDS * 100 + Math.round(HUMAN_MAX_CHARS_PER_MINUTE) * 2;
-const HUMAN_MAX_CHARS_PER_WORD = 60;
-
-function computeExpectedScore(correct, miss, chars){
-  const speed = Math.round((chars / PLAY_DURATION_SECONDS) * 60);
-  const baseScore = correct * 100 + speed * 2;
-  const missPenalty = Math.min(miss * 30, baseScore * 0.5);
-  return Math.max(0, Math.round(baseScore - missPenalty));
-}
-
-function isPlausibleStats(body, score){
-  const correct = body.correct;
-  const miss = body.miss;
-  const chars = body.chars;
-  if(![correct, miss, chars].every(v => Number.isInteger(v) && v >= 0)) return false;
-  if(correct === 0) return false;
-  if(correct > HUMAN_MAX_WORDS) return false;
-  if(chars > HUMAN_MAX_CHARS) return false;
-  if(chars < correct) return false;
-  if(chars > correct * HUMAN_MAX_CHARS_PER_WORD) return false;
-  if(miss > 2000) return false;
-  if(score > HUMAN_MAX_SCORE) return false;
-  return computeExpectedScore(correct, miss, chars) === score;
-}
-
 const RANKING_MAX = 20;
 const RANKING_MODES = ["hiragana", "katakana", "sentence"];
 const RANKING_LEVELS = ["beginner", "intermediate", "advanced"];
@@ -870,45 +836,10 @@ export class Ranking {
     return new Response(JSON.stringify(data), { status: status || 200, headers: corsHeaders() });
   }
 
-  async startPlay(){
-    const now = Date.now();
-    const expired = await this.state.storage.list({ prefix: "play:", end: `play:${String(now - PLAY_TOKEN_TTL_MS).padStart(13, "0")}` });
-    const staleKeys = Array.from(expired.keys());
-    for(let i = 0; i < staleKeys.length; i += 128){
-      await this.state.storage.delete(staleKeys.slice(i, i + 128));
-    }
-    const active = await this.state.storage.list({ prefix: "play:", limit: PLAY_TOKEN_MAX_ACTIVE });
-    if(active.size >= PLAY_TOKEN_MAX_ACTIVE){
-      return this.jsonResponse({ error: "too_many_requests" }, 429);
-    }
-    const playToken = `${String(now).padStart(13, "0")}.${crypto.randomUUID()}`;
-    await this.state.storage.put(`play:${playToken}`, { startedAt: now });
-    return this.jsonResponse({ playToken });
-  }
-
-  async consumePlayToken(playToken){
-    if(typeof playToken !== "string" || !PLAY_TOKEN_RE.test(playToken)) return null;
-    const key = `play:${playToken}`;
-    const entry = await this.state.storage.get(key);
-    if(!entry) return null;
-    await this.state.storage.delete(key);
-    const elapsed = Date.now() - entry.startedAt;
-    if(elapsed < PLAY_MIN_ELAPSED_MS || elapsed > PLAY_TOKEN_TTL_MS) return null;
-    return entry;
-  }
-
   async submitScore(mode, level, body, internal){
     const score = Math.round(Number(body.score));
-    if(!Number.isFinite(score) || score <= 0){
+    if(!Number.isFinite(score)){
       return this.jsonResponse({ error: "invalid_score" }, 400);
-    }
-
-    if(score > HUMAN_MAX_SCORE){
-      return this.jsonResponse({ error: "invalid_play" }, 400);
-    }
-    const playEntry = await this.consumePlayToken(body.playToken);
-    if(!playEntry || !isPlausibleStats(body, score)){
-      return this.jsonResponse({ error: "invalid_play" }, 400);
     }
 
     const eventData = await getEventSettings(this.env);
@@ -945,9 +876,7 @@ export class Ranking {
       return this.jsonResponse({ rank: monthRank, top20: stripSubs(monthScores), eventMode: true, month: eventMonth });
     }
 
-    let name = sanitizeRankingName(body.name);
-    const nameCheck = await checkNameAllowed(this.env, name);
-    if(!nameCheck.ok && nameCheck.error === "name_blocked") name = "GUEST";
+    const name = sanitizeRankingName(body.name);
 
     const totalOut = insertRankingScore(this.scores, score, name);
     this.scores = totalOut.list;
@@ -1004,10 +933,6 @@ export class Ranking {
       if(body.action !== undefined){
         if(!internal){
           return this.jsonResponse({ error: "forbidden" }, 403);
-        }
-
-        if(body.action === "startPlay"){
-          return this.startPlay();
         }
 
         if((body.action === "clear" || body.action === "delete") && body.period === "today" && !isTodayRankingActive()){
@@ -1156,6 +1081,36 @@ const REGISTER_MAX_PER_IP = 10;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 const LIMIT_RETENTION_MS = 60 * 60 * 1000;
 
+const PASSKEY_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const PASSKEY_MAX_CHALLENGES = 200;
+const PASSKEY_MAX_PER_USER = 5;
+
+function getUserPasskeyOrigins(env){
+  return String(env.USER_PASSKEY_ORIGINS || "").split(",").map(v => v.trim()).filter(Boolean);
+}
+
+function originHost(origin){
+  try{
+    return new URL(origin).hostname;
+  }catch(e){
+    return "";
+  }
+}
+
+function parseUserClientData(bytes, expectedType, allowedOrigins){
+  let clientData;
+  try{
+    clientData = JSON.parse(new TextDecoder().decode(bytes));
+  }catch(e){
+    return null;
+  }
+  if(!clientData || clientData.type !== expectedType) return null;
+  if(!allowedOrigins.includes(clientData.origin)) return null;
+  if(clientData.crossOrigin === true) return null;
+  if(typeof clientData.challenge !== "string") return null;
+  return clientData;
+}
+
 function isValidUserId(id){
   return typeof id === "string" && USER_ID_RE.test(id);
 }
@@ -1196,11 +1151,15 @@ export class UserAuth {
     this.sessions = null;
     this.pending = null;
     this.limits = null;
+    this.challenges = null;
+    this.passkeyIndex = null;
   }
 
   async load(){
-    if(this.users && this.sessions && this.pending && this.limits) return;
-    const stored = await this.state.storage.get(["users", "sessions", "pending", "limits"]);
+    if(this.users && this.sessions && this.pending && this.limits && this.challenges && this.passkeyIndex) return;
+    const stored = await this.state.storage.get(["users", "sessions", "pending", "limits", "challenges", "passkeyIndex"]);
+    this.challenges = stored.get("challenges") || {};
+    this.passkeyIndex = stored.get("passkeyIndex") || {};
     this.users = stored.get("users") || {};
     this.sessions = stored.get("sessions") || {};
     this.pending = stored.get("pending") || {};
@@ -1224,6 +1183,35 @@ export class UserAuth {
     this.limits[key] = entry;
   }
 
+  sessionUser(token){
+    const entry = this.sessions[token];
+    if(!entry || entry.expires < Date.now()) return null;
+    const user = this.users[entry.sub];
+    return user ? { sub: entry.sub, user } : null;
+  }
+
+  async newChallenge(sub, type){
+    const challenge = b64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
+    this.challenges[challenge] = { expires: Date.now() + PASSKEY_CHALLENGE_TTL_MS, sub, type };
+    const keys = Object.keys(this.challenges);
+    if(keys.length > PASSKEY_MAX_CHALLENGES){
+      keys.sort((a, b) => this.challenges[a].expires - this.challenges[b].expires);
+      for(const key of keys.slice(0, keys.length - PASSKEY_MAX_CHALLENGES)){
+        delete this.challenges[key];
+      }
+    }
+    await this.state.storage.put("challenges", this.challenges);
+    return challenge;
+  }
+
+  async takeChallenge(challenge, sub, type){
+    const entry = this.challenges[challenge];
+    if(!entry || entry.expires < Date.now() || entry.type !== type || entry.sub !== sub) return false;
+    delete this.challenges[challenge];
+    await this.state.storage.put("challenges", this.challenges);
+    return true;
+  }
+
   issueSession(sub){
     const token = crypto.randomUUID();
     this.sessions[token] = { sub, expires: Date.now() + LOGIN_SESSION_TTL_MS };
@@ -1237,6 +1225,9 @@ export class UserAuth {
     }
     for(const token of Object.keys(this.pending)){
       if(this.pending[token].expires < now) delete this.pending[token];
+    }
+    for(const key of Object.keys(this.challenges)){
+      if(this.challenges[key].expires < now) delete this.challenges[key];
     }
     for(const key of Object.keys(this.limits)){
       const entry = this.limits[key];
@@ -1349,6 +1340,178 @@ export class UserAuth {
       return new Response(JSON.stringify({ isNewUser: false, token, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null, titles: user.titles || null }), { headers: corsHeaders() });
     }
 
+    if(body.action === "passkeyRegisterOptions"){
+      const me = this.sessionUser(body.token);
+      if(!me){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const origin = String(body.origin || "");
+      if(!getUserPasskeyOrigins(this.env).includes(origin)){
+        return new Response(JSON.stringify({ error: "passkey_origin_not_allowed" }), { status: 400, headers: corsHeaders() });
+      }
+      const list = me.user.passkeys || [];
+      if(list.length >= PASSKEY_MAX_PER_USER){
+        return new Response(JSON.stringify({ error: "too_many_passkeys" }), { status: 400, headers: corsHeaders() });
+      }
+      if(!me.user.passkeyHandle){
+        me.user.passkeyHandle = b64urlEncode(crypto.getRandomValues(new Uint8Array(16)));
+        await this.state.storage.put("users", this.users);
+      }
+      const rpId = originHost(origin);
+      const challenge = await this.newChallenge(me.sub, "create");
+      const accountName = me.sub.startsWith("id:") ? me.sub.slice(3) : me.user.name;
+      return new Response(JSON.stringify({
+        publicKey: {
+          challenge,
+          rp: { id: rpId, name: "シンプルタイピング" },
+          user: { id: me.user.passkeyHandle, name: accountName, displayName: me.user.name },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "preferred" },
+          excludeCredentials: list.filter(c => c.rpId === rpId).map(c => ({ type: "public-key", id: c.id })),
+          attestation: "none",
+          timeout: 60000
+        }
+      }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "passkeyRegister"){
+      const me = this.sessionUser(body.token);
+      if(!me){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const invalid = () => new Response(JSON.stringify({ error: "invalid_credential" }), { status: 400, headers: corsHeaders() });
+      const list = me.user.passkeys || [];
+      if(list.length >= PASSKEY_MAX_PER_USER){
+        return new Response(JSON.stringify({ error: "too_many_passkeys" }), { status: 400, headers: corsHeaders() });
+      }
+      try{
+        const cred = body.credential;
+        const clientDataBytes = b64urlDecode(cred.response.clientDataJSON);
+        const clientData = parseUserClientData(clientDataBytes, "webauthn.create", getUserPasskeyOrigins(this.env));
+        if(!clientData) return invalid();
+        if(!(await this.takeChallenge(clientData.challenge, me.sub, "create"))) return invalid();
+        const attestation = cborDecode(b64urlDecode(cred.response.attestationObject), 0).value;
+        const authData = attestation.get("authData");
+        const parsed = parseAuthData(authData);
+        const rpId = originHost(clientData.origin);
+        const expectedRpIdHash = await sha256(new TextEncoder().encode(rpId));
+        if(!bytesEqual(parsed.rpIdHash, expectedRpIdHash)) return invalid();
+        if(!(parsed.flags & 0x01) || !(parsed.flags & 0x40)) return invalid();
+        let offset = 37 + 16;
+        const credIdLength = (authData[offset] << 8) | authData[offset + 1];
+        offset += 2;
+        const credId = b64urlEncode(authData.slice(offset, offset + credIdLength));
+        offset += credIdLength;
+        const key = coseToCredentialKey(cborDecode(authData, offset).value);
+        if(!key) return invalid();
+        if(this.passkeyIndex[credId]) return invalid();
+        list.push({
+          id: credId,
+          alg: key.alg,
+          jwk: key.jwk,
+          rpId,
+          signCount: parsed.signCount,
+          createdAt: Date.now(),
+          lastUsedAt: 0,
+          label: describeDevice(body.userAgent)
+        });
+        me.user.passkeys = list;
+        this.passkeyIndex[credId] = me.sub;
+        await this.state.storage.put("users", this.users);
+        await this.state.storage.put("passkeyIndex", this.passkeyIndex);
+      }catch(e){
+        return invalid();
+      }
+      return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "passkeyLoginOptions"){
+      const origin = String(body.origin || "");
+      if(!getUserPasskeyOrigins(this.env).includes(origin)){
+        return new Response(JSON.stringify({ error: "passkey_origin_not_allowed" }), { status: 400, headers: corsHeaders() });
+      }
+      const ip = String(body.ip || "unknown").slice(0, 64);
+      const locked = this.lockRemainingSeconds(`login-ip:${ip}`);
+      if(locked > 0){
+        return new Response(JSON.stringify({ error: "locked", retryAfterSeconds: locked }), { status: 429, headers: corsHeaders() });
+      }
+      const challenge = await this.newChallenge(null, "get");
+      return new Response(JSON.stringify({ challenge, rpId: originHost(origin) }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "passkeyLogin"){
+      const ip = String(body.ip || "unknown").slice(0, 64);
+      const ipKey = `login-ip:${ip}`;
+      const locked = this.lockRemainingSeconds(ipKey);
+      if(locked > 0){
+        return new Response(JSON.stringify({ error: "locked", retryAfterSeconds: locked }), { status: 429, headers: corsHeaders() });
+      }
+      const fail = async () => {
+        this.recordHit(ipKey, LOGIN_MAX_PER_IP, LOGIN_WINDOW_MS);
+        await this.state.storage.put("limits", this.limits);
+        return new Response(JSON.stringify({ error: "invalid_credentials" }), { status: 401, headers: corsHeaders() });
+      };
+      let sub = "";
+      let user = null;
+      try{
+        const cred = body.credential;
+        const clientDataBytes = b64urlDecode(cred.response.clientDataJSON);
+        const clientData = parseUserClientData(clientDataBytes, "webauthn.get", getUserPasskeyOrigins(this.env));
+        if(!clientData) return fail();
+        if(!(await this.takeChallenge(clientData.challenge, null, "get"))) return fail();
+        sub = this.passkeyIndex[cred.id] || "";
+        user = sub ? this.users[sub] : null;
+        const stored = user ? (user.passkeys || []).find(c => c.id === cred.id) : null;
+        if(!stored) return fail();
+        const rpId = originHost(clientData.origin);
+        if(stored.rpId !== rpId) return fail();
+        const authData = b64urlDecode(cred.response.authenticatorData);
+        const parsed = parseAuthData(authData);
+        const expectedRpIdHash = await sha256(new TextEncoder().encode(rpId));
+        if(!bytesEqual(parsed.rpIdHash, expectedRpIdHash)) return fail();
+        if(!(parsed.flags & 0x01)) return fail();
+        const clientDataHash = await sha256(clientDataBytes);
+        const signedData = concatBytes(authData, clientDataHash);
+        const ok = await verifyAssertionSignature(stored, signedData, b64urlDecode(cred.response.signature));
+        if(!ok) return fail();
+        const previous = stored.signCount || 0;
+        if((previous !== 0 || parsed.signCount !== 0) && parsed.signCount <= previous) return fail();
+        stored.signCount = parsed.signCount;
+        stored.lastUsedAt = Date.now();
+        await this.state.storage.put("users", this.users);
+      }catch(e){
+        return fail();
+      }
+      const token = this.issueSession(sub);
+      await this.state.storage.put("sessions", this.sessions);
+      return new Response(JSON.stringify({ isNewUser: false, token, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null, titles: user.titles || null }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "passkeyList"){
+      const me = this.sessionUser(body.token);
+      if(!me){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const passkeys = (me.user.passkeys || []).map(c => ({ id: c.id, label: c.label || "不明な端末", createdAt: c.createdAt || 0, lastUsedAt: c.lastUsedAt || 0 }));
+      return new Response(JSON.stringify({ passkeys }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "passkeyDelete"){
+      const me = this.sessionUser(body.token);
+      if(!me){
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      }
+      const list = me.user.passkeys || [];
+      if(typeof body.id !== "string" || !list.some(c => c.id === body.id)){
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404, headers: corsHeaders() });
+      }
+      me.user.passkeys = list.filter(c => c.id !== body.id);
+      delete this.passkeyIndex[body.id];
+      await this.state.storage.put("users", this.users);
+      await this.state.storage.put("passkeyIndex", this.passkeyIndex);
+      return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
+    }
+
     if(body.action === "register"){
       const { pendingToken, name } = body;
       const entry = this.pending[pendingToken];
@@ -1423,7 +1586,7 @@ export class UserAuth {
         return new Response(JSON.stringify({ error: "invalid_mode" }), { status: 400, headers: corsHeaders() });
       }
       const score = Math.round(Number(body.score));
-      if(!Number.isFinite(score) || score <= 0 || score > HUMAN_MAX_SCORE){
+      if(!Number.isFinite(score) || score <= 0){
         return new Response(JSON.stringify({ error: "invalid_score" }), { status: 400, headers: corsHeaders() });
       }
       const key = `highScore_${mode}_${level}`;
@@ -1652,6 +1815,10 @@ export class UserAuth {
       if(!this.users[sub]){
         return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: corsHeaders() });
       }
+      for(const passkey of (this.users[sub].passkeys || [])){
+        delete this.passkeyIndex[passkey.id];
+      }
+      await this.state.storage.put("passkeyIndex", this.passkeyIndex);
       delete this.users[sub];
       for(const token of Object.keys(this.sessions)){
         if(this.sessions[token].sub === sub) delete this.sessions[token];
@@ -1912,6 +2079,23 @@ async function handleAuth(request, env){
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: body.action, id: body.id, password: body.password, ip })
+    }));
+    return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
+  }
+
+  if(["passkeyRegisterOptions", "passkeyRegister", "passkeyLoginOptions", "passkeyLogin", "passkeyList", "passkeyDelete"].includes(body.action)){
+    const res = await authStub.fetch(new Request("https://internal/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: body.action,
+        token: body.token,
+        id: body.id,
+        credential: body.credential,
+        origin: request.headers.get("Origin") || "",
+        ip: request.headers.get("CF-Connecting-IP") || "unknown",
+        userAgent: request.headers.get("User-Agent") || ""
+      })
     }));
     return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
   }
@@ -3234,26 +3418,6 @@ async function route(request, env){
       return handleAdminPresence(request, env);
     }
 
-    if(url.pathname === "/ranking-start"){
-      if(request.method === "OPTIONS"){
-        return new Response(null, { status: 204, headers: corsHeaders() });
-      }
-      if(request.method !== "POST"){
-        return new Response("method not allowed", { status: 405, headers: corsHeaders() });
-      }
-      const startMode = url.searchParams.get("mode") || "hiragana";
-      const startLevel = url.searchParams.get("level") || "beginner";
-      if(!isValidModeLevel(startMode, startLevel)){
-        return new Response(JSON.stringify({ error: "invalid_mode" }), { status: 400, headers: corsHeaders() });
-      }
-      const startStub = env.RANKING.get(env.RANKING.idFromName(`${startMode}:${startLevel}`));
-      return startStub.fetch(new Request("https://internal/ranking", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "startPlay" })
-      }));
-    }
-
     if(url.pathname === "/ranking"){
       const mode = url.searchParams.get("mode") || "hiragana";
       const level = url.searchParams.get("level") || "beginner";
@@ -3318,11 +3482,7 @@ async function route(request, env){
         const forwardBody = {
           score: body.score,
           name: body.name,
-          token: body.token,
-          playToken: body.playToken,
-          correct: body.correct,
-          miss: body.miss,
-          chars: body.chars
+          token: body.token
         };
         if(force === "event"){
           return new Response(JSON.stringify({ error: "no_event" }), { status: 409, headers: corsHeaders() });
