@@ -3117,6 +3117,464 @@ async function handleAdmin(request, env){
   return new Response(JSON.stringify({ error: "unknown action" }), { status: 400, headers: corsHeaders() });
 }
 
+const GHOST_RUN_MAX_MS = 106000;
+const GHOST_RECENT_MAX = 300;
+const GHOST_TOP_MAX = 30;
+const GHOST_LIST_SIZE = 10;
+const GHOST_MAX_WORDS = 300;
+const GHOST_MAX_MISSES = 300;
+const GHOST_MIN_WORDS = 3;
+const GHOST_MIN_GAP_MS = 40;
+const GHOST_RATE_MAX = 30;
+const GHOST_RATE_WINDOW_MS = 10 * 60 * 1000;
+const GHOST_INTERVAL_CAP_MS = 2000;
+const GHOST_RECOVER_CAP_MS = 3000;
+const GHOST_PROFILE_PAIR_MAX = 60;
+const GHOST_PROFILE_DECAY_AT = 4000;
+const GHOST_PROFILE_MIN_KEYS = 80;
+const GHOST_KEY_RE = /^[a-z-]$/;
+const GHOST_PAIR_RE = /^[a-z-]>[a-z-]$/;
+const GHOST_KINDS = ["near", "strong", "top", "learned", "id"];
+
+function sanitizeGhostTimes(raw, maxLen, minGap){
+  if(!Array.isArray(raw) || raw.length > maxLen) return null;
+  const out = [];
+  let prev = -minGap;
+  for(const value of raw){
+    const n = Math.round(Number(value));
+    if(!Number.isFinite(n) || n < 0 || n > GHOST_RUN_MAX_MS) return null;
+    if(n < prev + minGap) continue;
+    out.push(n);
+    prev = n;
+  }
+  return out;
+}
+
+function clampInt(value, min, max){
+  const n = Math.round(Number(value));
+  if(!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, n));
+}
+
+function sanitizeGhostKeys(raw){
+  const out = {};
+  if(!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for(const key of Object.keys(raw).slice(0, 40)){
+    if(!GHOST_KEY_RE.test(key)) continue;
+    const v = raw[key];
+    if(!v || typeof v !== "object") continue;
+    const n = clampInt(v.n, 0, 2000);
+    if(n === 0) continue;
+    const m = clampInt(v.m, 0, n);
+    const c = clampInt(v.c, 0, n);
+    const s = clampInt(v.s, 0, c * GHOST_INTERVAL_CAP_MS);
+    const q = clampInt(v.q, 0, c * GHOST_INTERVAL_CAP_MS * GHOST_INTERVAL_CAP_MS);
+    out[key] = { n, m, c, s, q };
+  }
+  return out;
+}
+
+function sanitizeGhostPairs(raw){
+  const out = {};
+  if(!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for(const key of Object.keys(raw).slice(0, 120)){
+    if(!GHOST_PAIR_RE.test(key)) continue;
+    const c = clampInt(raw[key], 0, 2000);
+    if(c > 0) out[key] = c;
+  }
+  return out;
+}
+
+function sanitizeGhostTiming(raw, cap){
+  if(!raw || typeof raw !== "object") return { n: 0, s: 0 };
+  const n = clampInt(raw.n, 0, 2000);
+  const s = clampInt(raw.s, 0, n * cap);
+  return { n, s };
+}
+
+function emptyGhostProfile(){
+  return { k: {}, p: {}, f: { n: 0, s: 0 }, r: { n: 0, s: 0 }, runs: 0, best: 0, name: "", updatedAt: 0 };
+}
+
+function ghostProfileTotal(profile){
+  let total = 0;
+  for(const key of Object.keys(profile.k)) total += profile.k[key].c;
+  return total;
+}
+
+function decayGhostProfile(profile){
+  const half = (n) => Math.floor(n / 2);
+  for(const key of Object.keys(profile.k)){
+    const e = profile.k[key];
+    profile.k[key] = { n: half(e.n), m: half(e.m), c: half(e.c), s: half(e.s), q: half(e.q) };
+    if(profile.k[key].n === 0) delete profile.k[key];
+  }
+  for(const key of Object.keys(profile.p)){
+    profile.p[key] = half(profile.p[key]);
+    if(profile.p[key] === 0) delete profile.p[key];
+  }
+  profile.f = { n: half(profile.f.n), s: half(profile.f.s) };
+  profile.r = { n: half(profile.r.n), s: half(profile.r.s) };
+}
+
+function mergeGhostProfile(profile, delta){
+  for(const key of Object.keys(delta.k)){
+    const d = delta.k[key];
+    const base = profile.k[key] || { n: 0, m: 0, c: 0, s: 0, q: 0 };
+    profile.k[key] = { n: base.n + d.n, m: base.m + d.m, c: base.c + d.c, s: base.s + d.s, q: base.q + d.q };
+  }
+  for(const key of Object.keys(delta.p)){
+    profile.p[key] = (profile.p[key] || 0) + delta.p[key];
+  }
+  const pairKeys = Object.keys(profile.p);
+  if(pairKeys.length > GHOST_PROFILE_PAIR_MAX){
+    pairKeys.sort((a, b) => profile.p[b] - profile.p[a]);
+    const kept = {};
+    for(const key of pairKeys.slice(0, GHOST_PROFILE_PAIR_MAX)) kept[key] = profile.p[key];
+    profile.p = kept;
+  }
+  profile.f = { n: profile.f.n + delta.f.n, s: profile.f.s + delta.f.s };
+  profile.r = { n: profile.r.n + delta.r.n, s: profile.r.s + delta.r.s };
+  if(ghostProfileTotal(profile) > GHOST_PROFILE_DECAY_AT) decayGhostProfile(profile);
+}
+
+function describeGhostHabit(profile){
+  const keys = Object.keys(profile.k);
+  let sumMs = 0;
+  let sumCount = 0;
+  for(const key of keys){
+    sumMs += profile.k[key].s;
+    sumCount += profile.k[key].c;
+  }
+  const slow = keys
+    .filter(key => profile.k[key].c >= 8)
+    .sort((a, b) => profile.k[b].s / profile.k[b].c - profile.k[a].s / profile.k[a].c)
+    .slice(0, 3);
+  const weak = keys
+    .filter(key => profile.k[key].n >= 8 && profile.k[key].m > 0)
+    .sort((a, b) => profile.k[b].m / profile.k[b].n - profile.k[a].m / profile.k[a].n)
+    .slice(0, 3);
+  const pairs = Object.keys(profile.p).sort((a, b) => profile.p[b] - profile.p[a]).slice(0, 3);
+  return {
+    avgMs: sumCount > 0 ? Math.round(sumMs / sumCount) : 0,
+    firstMs: profile.f.n > 0 ? Math.round(profile.f.s / profile.f.n) : 0,
+    recoverMs: profile.r.n > 0 ? Math.round(profile.r.s / profile.r.n) : 0,
+    slow,
+    weak,
+    pairs,
+    samples: sumCount
+  };
+}
+
+function ghostPublicEntry(entry){
+  return {
+    id: entry.id,
+    name: entry.name,
+    avatar: entry.avatar,
+    title: entry.title,
+    ts: entry.ts,
+    score: entry.score,
+    miss: entry.miss
+  };
+}
+
+function pickRandom(list){
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+export class GhostBank {
+  constructor(state, env){
+    this.state = state;
+    this.env = env;
+    this.recent = null;
+    this.top = null;
+    this.rate = new Map();
+  }
+
+  async load(){
+    if(this.recent && this.top) return;
+    const stored = await this.state.storage.get(["recent", "top"]);
+    this.recent = stored.get("recent") || [];
+    this.top = stored.get("top") || [];
+  }
+
+  json(data, status){
+    return new Response(JSON.stringify(data), { status: status || 200, headers: corsHeaders() });
+  }
+
+  rateLimited(ip){
+    const now = Date.now();
+    for(const [key, entry] of this.rate){
+      if(now - entry.firstAt > GHOST_RATE_WINDOW_MS) this.rate.delete(key);
+    }
+    const entry = this.rate.get(ip) || { count: 0, firstAt: now };
+    entry.count += 1;
+    this.rate.set(ip, entry);
+    return entry.count > GHOST_RATE_MAX;
+  }
+
+  allEntries(){
+    const seen = new Set();
+    const out = [];
+    for(const entry of this.top.concat(this.recent)){
+      if(seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      out.push(entry);
+    }
+    return out;
+  }
+
+  async submit(body){
+    const w = sanitizeGhostTimes(body.w, GHOST_MAX_WORDS, GHOST_MIN_GAP_MS);
+    const x = sanitizeGhostTimes(body.x, GHOST_MAX_MISSES, 0);
+    if(!w || !x || w.length < GHOST_MIN_WORDS){
+      return this.json({ error: "invalid_run" }, 400);
+    }
+    if(this.rateLimited(String(body.ip || "unknown"))){
+      return this.json({ error: "rate_limited" }, 429);
+    }
+    const pk = String(body.pk || "");
+    if(!pk) return this.json({ error: "invalid_player" }, 400);
+
+    const ts = Date.now();
+    const id = `${ts.toString(36)}${crypto.randomUUID().slice(0, 6)}`;
+    const entry = {
+      id,
+      pk,
+      name: sanitizeRankingName(body.name),
+      avatar: sanitizeAvatar(body.avatar),
+      title: sanitizeTitleId(body.title),
+      ts,
+      score: w.length,
+      miss: x.length
+    };
+
+    await this.load();
+    await this.state.storage.put(`r:${id}`, { w, x });
+
+    this.recent.unshift(entry);
+    const dropped = this.recent.splice(GHOST_RECENT_MAX);
+
+    const previousTop = this.top.find(e => e.pk === pk);
+    let topChanged = false;
+    const beatsPrevious = !previousTop || entry.score > previousTop.score || (entry.score === previousTop.score && entry.miss < previousTop.miss);
+    if(beatsPrevious){
+      if(previousTop){
+        this.top = this.top.filter(e => e.pk !== pk);
+        dropped.push(previousTop);
+      }
+      let pos = 0;
+      while(pos < this.top.length && (this.top[pos].score > entry.score || (this.top[pos].score === entry.score && this.top[pos].miss <= entry.miss))) pos++;
+      if(pos < GHOST_TOP_MAX){
+        this.top.splice(pos, 0, entry);
+        topChanged = true;
+        const overflow = this.top.splice(GHOST_TOP_MAX);
+        for(const e of overflow) dropped.push(e);
+      }
+    }
+
+    const keep = new Set(this.recent.concat(this.top).map(e => e.id));
+    const stale = dropped.filter(e => !keep.has(e.id)).map(e => `r:${e.id}`);
+    for(let i = 0; i < stale.length; i += 128){
+      await this.state.storage.delete(stale.slice(i, i + 128));
+    }
+
+    await this.state.storage.put({ recent: this.recent, top: this.top });
+
+    const profileKey = `p:${pk}`;
+    const profile = (await this.state.storage.get(profileKey)) || emptyGhostProfile();
+    mergeGhostProfile(profile, {
+      k: sanitizeGhostKeys(body.keys),
+      p: sanitizeGhostPairs(body.pairs),
+      f: sanitizeGhostTiming(body.first, GHOST_INTERVAL_CAP_MS),
+      r: sanitizeGhostTiming(body.recover, GHOST_RECOVER_CAP_MS)
+    });
+    profile.runs += 1;
+    profile.best = Math.max(profile.best, entry.score);
+    profile.name = entry.name;
+    profile.updatedAt = ts;
+    await this.state.storage.put(profileKey, profile);
+
+    const rank = topChanged ? this.top.findIndex(e => e.id === id) + 1 : null;
+    return this.json({ ok: true, id, rank: rank || null });
+  }
+
+  list(){
+    return this.json({
+      top: this.top.slice(0, GHOST_LIST_SIZE).map(ghostPublicEntry),
+      recent: this.recent.slice(0, 5).map(ghostPublicEntry),
+      total: this.recent.length
+    });
+  }
+
+  chooseByTarget(candidates, target, strong){
+    if(candidates.length === 0) return null;
+    let goal = target;
+    if(!(goal > 0)){
+      const scores = candidates.map(e => e.score).sort((a, b) => a - b);
+      goal = scores[Math.floor(scores.length / 2)];
+    }
+    if(strong){
+      const above = candidates.filter(e => e.score >= goal + 2 && e.score <= Math.ceil(goal * 1.3) + 2);
+      if(above.length > 0){
+        above.sort((a, b) => a.score - b.score);
+        return pickRandom(above.slice(0, 5));
+      }
+      const higher = candidates.filter(e => e.score > goal).sort((a, b) => a.score - b.score);
+      if(higher.length > 0) return pickRandom(higher.slice(0, 3));
+    }
+    const sorted = candidates.slice().sort((a, b) => Math.abs(a.score - goal) - Math.abs(b.score - goal));
+    return pickRandom(sorted.slice(0, 5));
+  }
+
+  async buildPick(entry, kind, withProfile){
+    const body = await this.state.storage.get(`r:${entry.id}`);
+    if(!body) return null;
+    const profile = await this.state.storage.get(`p:${entry.pk}`);
+    const out = {
+      kind,
+      ghost: { ...ghostPublicEntry(entry), w: body.w, x: body.x },
+      habit: profile ? describeGhostHabit(profile) : null,
+      profile: null
+    };
+    if(withProfile && profile && ghostProfileTotal(profile) >= GHOST_PROFILE_MIN_KEYS){
+      out.profile = {
+        k: profile.k,
+        p: profile.p,
+        f: profile.f,
+        r: profile.r,
+        runs: profile.runs,
+        updatedAt: profile.updatedAt
+      };
+    }
+    return out;
+  }
+
+  async pick(body){
+    const kind = GHOST_KINDS.includes(body.kind) ? body.kind : "near";
+    const own = String(body.pk || "");
+    const target = clampInt(body.target, 0, 1000);
+    const all = this.allEntries().filter(e => e.score >= GHOST_MIN_WORDS);
+    const others = all.filter(e => !own || e.pk !== own);
+    const pool = others.length > 0 ? others : all;
+
+    if(kind === "id"){
+      const entry = all.find(e => e.id === String(body.id || ""));
+      if(!entry) return this.json({ ghost: null });
+      return this.json(await this.buildPick(entry, kind, false) || { ghost: null });
+    }
+
+    if(kind === "top"){
+      const topPool = this.top.filter(e => !own || e.pk !== own);
+      const entry = topPool[0] || this.top[0];
+      if(!entry) return this.json({ ghost: null });
+      return this.json(await this.buildPick(entry, kind, false) || { ghost: null });
+    }
+
+    if(kind === "learned"){
+      const tried = new Set();
+      let fallback = null;
+      for(let attempt = 0; attempt < 5; attempt++){
+        const remaining = pool.filter(e => !tried.has(e.pk));
+        const entry = this.chooseByTarget(remaining, target, false);
+        if(!entry) break;
+        tried.add(entry.pk);
+        const result = await this.buildPick(entry, kind, true);
+        if(!result) continue;
+        if(result.profile) return this.json(result);
+        if(!fallback) fallback = result;
+      }
+      return this.json(fallback || { ghost: null });
+    }
+
+    const entry = this.chooseByTarget(pool, target, kind === "strong");
+    if(!entry) return this.json({ ghost: null });
+    return this.json(await this.buildPick(entry, kind, false) || { ghost: null });
+  }
+
+  async fetch(request){
+    if(request.method === "OPTIONS"){
+      return new Response(null, { status: 204, headers: corsHeaders() });
+    }
+    let body = {};
+    try{
+      body = await request.json();
+    }catch(e){
+      body = {};
+    }
+    await this.load();
+    if(body.action === "submit") return this.submit(body);
+    if(body.action === "list") return this.list();
+    if(body.action === "pick") return this.pick(body);
+    return this.json({ error: "unknown action" }, 400);
+  }
+}
+
+async function handleGhost(request, env){
+  if(request.method === "OPTIONS"){
+    return new Response(null, { status: 204, headers: corsHeaders() });
+  }
+  if(request.method !== "POST"){
+    return new Response("method not allowed", { status: 405, headers: corsHeaders() });
+  }
+  if(!env.GHOST_BANK){
+    return new Response(JSON.stringify({ error: "ghost_not_configured" }), { status: 503, headers: corsHeaders() });
+  }
+  let body;
+  try{
+    body = await request.json();
+  }catch(e){
+    return new Response(JSON.stringify({ error: "invalid body" }), { status: 400, headers: corsHeaders() });
+  }
+  if(!body || typeof body !== "object" || Array.isArray(body)){
+    return new Response(JSON.stringify({ error: "invalid body" }), { status: 400, headers: corsHeaders() });
+  }
+  if(!isValidModeLevel(body.mode, body.level)){
+    return new Response(JSON.stringify({ error: "invalid_mode" }), { status: 400, headers: corsHeaders() });
+  }
+  if(body.action !== "submit" && body.action !== "list" && body.action !== "pick"){
+    return new Response(JSON.stringify({ error: "unknown action" }), { status: 400, headers: corsHeaders() });
+  }
+
+  const forward = { action: body.action };
+  const session = body.token ? await resolveUserSession(env, body.token) : null;
+  const guestId = typeof body.gid === "string" && /^[0-9a-f-]{16,40}$/i.test(body.gid) ? body.gid.toLowerCase() : "";
+
+  if(body.action === "submit"){
+    if(session){
+      forward.pk = `u:${session.sub}`;
+      forward.name = session.name;
+    }else{
+      const rejected = await rejectIfNameNotAllowed(env, body.name);
+      if(rejected) return rejected;
+      const guestName = sanitizeRankingName(body.name);
+      forward.pk = guestId ? `g:${guestId}` : `g:${guestName}`;
+      forward.name = guestName;
+    }
+    forward.avatar = body.avatar;
+    forward.title = body.title;
+    forward.w = body.w;
+    forward.x = body.x;
+    forward.keys = body.keys;
+    forward.pairs = body.pairs;
+    forward.first = body.first;
+    forward.recover = body.recover;
+    forward.ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  }else if(body.action === "pick"){
+    forward.pk = session ? `u:${session.sub}` : (guestId ? `g:${guestId}` : "");
+    forward.kind = body.kind;
+    forward.id = body.id;
+    forward.target = body.target;
+  }
+
+  const stub = env.GHOST_BANK.get(env.GHOST_BANK.idFromName(`${body.mode}:${body.level}`));
+  return stub.fetch(new Request("https://internal/ghost", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(forward)
+  }));
+}
+
 const RANKING_EDGE_TTL_SECONDS = 10;
 
 async function route(request, env){
@@ -3146,6 +3604,10 @@ async function route(request, env){
 
     if(url.pathname === "/playlog"){
       return handlePlayLog(request, env);
+    }
+
+    if(url.pathname === "/ghost"){
+      return handleGhost(request, env);
     }
 
     if(url.pathname === "/presence"){
