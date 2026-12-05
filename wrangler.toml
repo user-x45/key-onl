@@ -42,6 +42,10 @@ class_name = "EventSettings"
 name = "PRESENCE"
 class_name = "Presence"
 
+[[durable_objects.bindings]]
+name = "GHOST_BANK"
+class_name = "GhostBank"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Lobby", "Match"]
@@ -77,6 +81,10 @@ new_sqlite_classes = ["EventSettings"]
 [[migrations]]
 tag = "v9"
 new_sqlite_classes = ["Presence"]
+
+[[migrations]]
+tag = "v10"
+new_sqlite_classes = ["GhostBank"]
 
 [ai]
 binding = "AI"
