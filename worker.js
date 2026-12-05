@@ -1567,6 +1567,7 @@ export class UserAuth {
       const list = Object.keys(this.users).map(sub => ({
         sub,
         name: this.users[sub].name,
+        avatar: this.users[sub].avatar || null,
         highScores: this.users[sub].highScores || {}
       }));
       return new Response(JSON.stringify({ users: list }), { headers: corsHeaders() });
