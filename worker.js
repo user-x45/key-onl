@@ -60,7 +60,7 @@ function sanitizeAvatar(raw){
   return out.join(".");
 }
 
-const TITLE_COUNT = 90;
+const TITLE_COUNT = 103;
 const KEY_STATS_PAIR_MAX = 150;
 const TITLE_COUNTER_MAX = 100;
 const TITLE_COUNTER_CAP = 100000000;
