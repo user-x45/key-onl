@@ -43,6 +43,12 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const LOBBY_SEARCH_MS = 70000;
 
 const MATCH_MAX_MESSAGE_LENGTH = 256;
+const MATCH_CHAT_COUNT = 6;
+const MATCH_CHAT_MIN_GAP_MS = 800;
+const MATCH_CHAT_MAX = 20;
+const MATCH_READY_FALLBACK_MS = 8000;
+const PLAY_RECORD_TYPES = ["solo", "online", "friend", "ghost"];
+const PLAY_RECORD_RESULTS = ["win", "lose", "draw"];
 
 const AVATAR_LIMITS = [3, 6, 10, 11, 8, 4, 7, 5, 13, 8, 10];
 
@@ -446,6 +452,24 @@ export class Match {
     this.startedAt = 0;
     this.ended = false;
     this.waitTimeoutId = null;
+    this.ready = { p1: false, p2: false };
+    this.starting = false;
+    this.readyFallbackId = null;
+    this.chatState = {
+      p1: { count: 0, last: 0 },
+      p2: { count: 0, last: 0 }
+    };
+  }
+
+  tryStart(){
+    if(this.starting || this.ended) return;
+    if(!this.players.p1 || !this.players.p2) return;
+    this.starting = true;
+    if(this.readyFallbackId){
+      clearTimeout(this.readyFallbackId);
+      this.readyFallbackId = null;
+    }
+    this.startMatch();
   }
 
   async fetch(request){
@@ -473,8 +497,11 @@ export class Match {
         clearTimeout(this.waitTimeoutId);
         this.waitTimeoutId = null;
       }
-      if(!this.wordDeck){
-        this.startMatch();
+      if(!this.starting && !this.readyFallbackId){
+        this.readyFallbackId = setTimeout(() => {
+          this.readyFallbackId = null;
+          this.tryStart();
+        }, MATCH_READY_FALLBACK_MS);
       }
     } else if(!this.waitTimeoutId){
       this.waitTimeoutId = setTimeout(() => {
@@ -502,7 +529,30 @@ export class Match {
       let msg;
       try{ msg = JSON.parse(event.data); }catch(e){ return; }
       if(!msg || typeof msg !== "object") return;
-      if(!this.startedAt || !this.wordDeck || this.ended) return;
+      if(this.ended) return;
+
+      if(!this.startedAt){
+        if(msg.type === "ready"){
+          this.ready[role] = true;
+          if(this.ready.p1 && this.ready.p2) this.tryStart();
+        } else if(msg.type === "chat" && !this.starting){
+          const id = msg.id;
+          if(!Number.isInteger(id) || id < 0 || id >= MATCH_CHAT_COUNT) return;
+          const chat = this.chatState[role];
+          const now = Date.now();
+          if(chat.count >= MATCH_CHAT_MAX || now - chat.last < MATCH_CHAT_MIN_GAP_MS) return;
+          chat.count += 1;
+          chat.last = now;
+          const otherRole = role === "p1" ? "p2" : "p1";
+          if(this.players[otherRole]){
+            try{
+              this.players[otherRole].send(JSON.stringify({ type: "chat", id }));
+            }catch(e){}
+          }
+        }
+        return;
+      }
+      if(!this.wordDeck) return;
 
       const state = this.scores[role];
       if(state.finished) return;
@@ -1451,6 +1501,11 @@ export class UserAuth {
         miss: Math.round(Number(body.miss)) || 0,
         score: Math.round(Number(body.score)) || 0
       };
+      if(PLAY_RECORD_TYPES.includes(body.matchType) && body.matchType !== "solo"){
+        record.matchType = body.matchType;
+        record.result = PLAY_RECORD_RESULTS.includes(body.result) ? body.result : "draw";
+        record.opponent = String(body.opponent || "").trim().slice(0, 6);
+      }
       user.playRecords.unshift(record);
       user.playRecords = user.playRecords.slice(0, PLAY_RECORD_MAX);
       await this.state.storage.put("users", this.users);
@@ -1928,7 +1983,7 @@ async function handleAuth(request, env){
     const res = await authStub.fetch(new Request("https://internal/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "addPlayRecord", token: body.token, mode: body.mode, level: body.level, accuracy: body.accuracy, speed: body.speed, miss: body.miss, score: body.score })
+      body: JSON.stringify({ action: "addPlayRecord", token: body.token, mode: body.mode, level: body.level, accuracy: body.accuracy, speed: body.speed, miss: body.miss, score: body.score, matchType: body.matchType, result: body.result, opponent: body.opponent })
     }));
     return new Response(await res.text(), { headers: corsHeaders() });
   }
