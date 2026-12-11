@@ -1425,7 +1425,19 @@ export class UserAuth {
         newUser.passSalt = entry.salt;
         newUser.passHash = entry.hash;
       }
-      if(guest !== undefined) importGuestData(newUser, guest);
+      if(guest !== undefined){
+        importGuestData(newUser, guest);
+        const settings = (guest && guest.displaySettings) || {};
+        newUser.inputMode = guest && guest.inputMode === "textbox" ? "textbox" : "realtime";
+        newUser.displaySettings = {
+          showRomaji: settings.showRomaji !== false,
+          showHiragana: settings.showHiragana !== false,
+          romajiUppercase: settings.romajiUppercase === true,
+          showKeyboard: settings.showKeyboard !== false
+        };
+        const avatar = sanitizeAvatar(guest && guest.avatar);
+        if(avatar) newUser.avatar = avatar;
+      }
       this.users[entry.sub] = newUser;
       delete this.pending[pendingToken];
       const token = crypto.randomUUID();
@@ -1433,7 +1445,7 @@ export class UserAuth {
       await this.state.storage.put("users", this.users);
       await this.state.storage.put("pending", this.pending);
       await this.state.storage.put("sessions", this.sessions);
-      return new Response(JSON.stringify({ token, name: cleanName, titles: newUser.titles || null }), { headers: corsHeaders() });
+      return new Response(JSON.stringify({ token, name: cleanName, titles: newUser.titles || null, inputMode: newUser.inputMode || null, displaySettings: newUser.displaySettings || null, avatar: newUser.avatar || null, imported: Boolean(guest) }), { headers: corsHeaders() });
     }
 
     if(body.action === "resolveSession"){
@@ -1454,7 +1466,9 @@ export class UserAuth {
       if(!user){
         return new Response(JSON.stringify({ valid: false }), { headers: corsHeaders() });
       }
-      return new Response(JSON.stringify({ valid: true, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null, titles: user.titles || null }), { headers: corsHeaders() });
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(entry.sub));
+      const uid = [...new Uint8Array(digest).slice(0, 8)].map(b => b.toString(16).padStart(2, "0")).join("");
+      return new Response(JSON.stringify({ valid: true, uid, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null, titles: user.titles || null }), { headers: corsHeaders() });
     }
 
     if(body.action === "getHighScores"){
