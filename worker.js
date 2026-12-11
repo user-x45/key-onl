@@ -1192,6 +1192,58 @@ async function passwordMatches(password, record){
   return bytesEqual(hash, b64urlDecode(record.hash));
 }
 
+function importGuestData(user, guest){
+  const data = guest && typeof guest === "object" ? guest : {};
+  const int = (v, max) => Math.min(max, Math.max(0, Math.round(Number(v)) || 0));
+  const obj = (v) => v && typeof v === "object" ? v : {};
+  for(const mode of RANKING_MODES){
+    for(const level of RANKING_LEVELS){
+      const key = `highScore_${mode}_${level}`;
+      const score = int(obj(data.highScores)[key], 1000000000);
+      if(score > 0) user.highScores[key] = score;
+    }
+  }
+  user.playRecords = (Array.isArray(data.playRecords) ? data.playRecords : [])
+    .filter(r => r && isValidModeLevel(r.mode, r.level))
+    .slice(0, PLAY_RECORD_MAX)
+    .map(r => {
+      const record = { mode: r.mode, level: r.level, playedAt: int(r.playedAt, Date.now()), accuracy: int(r.accuracy, 100), speed: int(r.speed, 100000), miss: int(r.miss, 100000), score: int(r.score, 1000000000) };
+      if(PLAY_RECORD_TYPES.includes(r.matchType) && r.matchType !== "solo"){
+        record.matchType = r.matchType;
+        record.result = PLAY_RECORD_RESULTS.includes(r.result) ? r.result : "draw";
+        record.opponent = String(r.opponent || "").trim().slice(0, 6);
+      }
+      return record;
+    });
+  const titles = obj(data.titles);
+  const owned = new Set([0]);
+  for(const raw of (Array.isArray(titles.owned) ? titles.owned : []).slice(0, TITLE_COUNT)){
+    const id = sanitizeTitleId(raw);
+    if(id !== "") owned.add(Number(id));
+  }
+  const counts = {};
+  for(const key of Object.keys(obj(titles.counts)).slice(0, TITLE_COUNTER_MAX)){
+    const v = int(titles.counts[key], TITLE_COUNTER_CAP);
+    if(/^[a-z0-9_]{1,40}$/.test(key) && v > 0) counts[key] = v;
+  }
+  const selected = owned.has(Number(titles.selected)) ? Number(titles.selected) : 0;
+  user.titles = { owned: [...owned].sort((a, b) => a - b), selected, counts };
+  const stats = obj(data.keyStats);
+  const k = {};
+  for(const key of Object.keys(obj(stats.k)).slice(0, 40)){
+    const v = obj(stats.k[key]);
+    const n = int(v.n, 1000000000);
+    if(/^[a-z-]$/.test(key) && n > 0) k[key] = { n, m: int(v.m, n) };
+  }
+  const p = Object.fromEntries(Object.entries(obj(stats.p))
+    .filter(([key]) => /^[a-z-]>[a-z-]$/.test(key))
+    .map(([key, v]) => [key, int(v, 1000000000)])
+    .filter(([, v]) => v > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, KEY_STATS_PAIR_MAX));
+  user.keyStats = { k, p };
+}
+
 export class UserAuth {
   constructor(state, env){
     this.state = state;
@@ -1357,7 +1409,7 @@ export class UserAuth {
     }
 
     if(body.action === "register"){
-      const { pendingToken, name } = body;
+      const { pendingToken, name, guest } = body;
       const entry = this.pending[pendingToken];
       if(!entry || entry.expires < Date.now()){
         return new Response(JSON.stringify({ error: "invalid pending token" }), { status: 400, headers: corsHeaders() });
@@ -1373,6 +1425,7 @@ export class UserAuth {
         newUser.passSalt = entry.salt;
         newUser.passHash = entry.hash;
       }
+      if(guest !== undefined) importGuestData(newUser, guest);
       this.users[entry.sub] = newUser;
       delete this.pending[pendingToken];
       const token = crypto.randomUUID();
@@ -1380,7 +1433,7 @@ export class UserAuth {
       await this.state.storage.put("users", this.users);
       await this.state.storage.put("pending", this.pending);
       await this.state.storage.put("sessions", this.sessions);
-      return new Response(JSON.stringify({ token, name: cleanName }), { headers: corsHeaders() });
+      return new Response(JSON.stringify({ token, name: cleanName, titles: newUser.titles || null }), { headers: corsHeaders() });
     }
 
     if(body.action === "resolveSession"){
@@ -1941,7 +1994,7 @@ async function handleAuth(request, env){
     const res = await authStub.fetch(new Request("https://internal/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "register", pendingToken: body.pendingToken, name: body.name })
+      body: JSON.stringify({ action: "register", pendingToken: body.pendingToken, name: body.name, guest: body.guest })
     }));
     return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
   }
