@@ -1135,6 +1135,35 @@ function isValidUserId(id){
   return typeof id === "string" && USER_ID_RE.test(id);
 }
 
+function isWeakPassword(password, id){
+  const lower = password.toLowerCase();
+  if(new Set(lower).size < 5 || /(.)\1{3}/.test(lower) || /^(.+)\1+$/.test(lower)) return true;
+  if(id && lower.includes(id)) return true;
+  const words = ["password", "passw", "pass", "qwerty", "qwertyuiop", "asdfgh", "asdfghjkl", "zxcvbn", "admin", "welcome", "iloveyou", "letmein", "dragon", "monkey", "test", "login", "abc", "abcd", "aaaa", "sakura", "typing", "styping", "simpletyping"];
+  const letters = lower.replace(/[^a-z]/g, "");
+  const unleet = lower.replace(/@/g, "a").replace(/0/g, "o").replace(/\$/g, "s").replace(/[^a-z]/g, "");
+  if(words.includes(letters) || words.includes(unleet)) return true;
+  const rows = ["0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl", "zxcvbnm", "1qaz", "2wsx", "3edc"];
+  const runs = rows.concat(rows.map(r => [...r].reverse().join("")));
+  let rest = "";
+  for(let i = 0; i < lower.length;){
+    let len = 0;
+    for(let n = lower.length - i; n >= 3; n--){
+      if(runs.some(r => r.includes(lower.slice(i, i + n)))){
+        len = n;
+        break;
+      }
+    }
+    if(len){
+      i += len;
+    }else{
+      rest += lower[i];
+      i++;
+    }
+  }
+  return rest.length < 4;
+}
+
 function isValidPassword(password){
   if(typeof password !== "string") return false;
   if(password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) return false;
@@ -1276,6 +1305,9 @@ export class UserAuth {
       }
       if(!isValidPassword(password)){
         return new Response(JSON.stringify({ error: "invalid_password" }), { status: 400, headers: corsHeaders() });
+      }
+      if(isWeakPassword(password, id)){
+        return new Response(JSON.stringify({ error: "weak_password" }), { status: 400, headers: corsHeaders() });
       }
       this.recordHit(regKey, REGISTER_MAX_PER_IP, REGISTER_WINDOW_MS);
       await this.state.storage.put("limits", this.limits);
