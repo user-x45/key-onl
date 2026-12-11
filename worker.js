@@ -2138,7 +2138,7 @@ async function handlePlayLog(request, env){
   return new Response(await res.text(), { headers: corsHeaders() });
 }
 
-const PRESENCE_ACTIVITIES = ["idle", "solo", "online", "friend", "matching"];
+const PRESENCE_ACTIVITIES = ["idle", "solo", "online", "friend", "ghost", "matching"];
 const PRESENCE_PAGES = ["main", "event", "school"];
 const PRESENCE_MODES = [...RANKING_MODES, "longtext"];
 const PRESENCE_MAX_CLIENTS = 2000;
