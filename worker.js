@@ -784,14 +784,15 @@ function sanitizeGuestId(raw){
 }
 
 function rankingPlayerKey(entry){
-  return entry.sub ? `s:${entry.sub}` : `n:${entry.name}`;
+  return entry.sub ? `s:${entry.sub}` : null;
 }
 
 function insertRankingScore(list, score, name, playerSub){
-  const probe = { name, sub: playerSub };
-  const key = rankingPlayerKey(probe);
-  const existingIndex = list.findIndex(s => rankingPlayerKey(s) === key);
-  if(existingIndex !== -1 && list[existingIndex].score >= score){
+  const key = playerSub ? `s:${playerSub}` : null;
+  const existingIndex = key
+    ? list.findIndex(s => rankingPlayerKey(s) === key)
+    : list.findIndex(s => !s.sub && s.score === score && s.name === name);
+  if(existingIndex !== -1 && (!key || list[existingIndex].score >= score)){
     return { list, rank: existingIndex < RANKING_MAX ? existingIndex + 1 : null, changed: false };
   }
   const others = existingIndex === -1 ? list : list.filter((s, i) => i !== existingIndex);
@@ -810,6 +811,7 @@ function dedupeRanking(list){
   const seen = new Set();
   return list.filter(s => {
     const key = rankingPlayerKey(s);
+    if(!key) return true;
     if(seen.has(key)) return false;
     seen.add(key);
     return true;
