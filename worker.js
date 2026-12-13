@@ -779,19 +779,41 @@ function normalizePeriod(raw){
   return RANKING_PERIODS.includes(raw) ? raw : "total";
 }
 
-function insertRankingScore(list, score, name){
-  const existingIndex = list.findIndex(s => s.score === score && s.name === name);
-  if(existingIndex !== -1){
+function sanitizeGuestId(raw){
+  return typeof raw === "string" && /^[0-9a-f-]{16,40}$/i.test(raw) ? raw.toLowerCase() : "";
+}
+
+function rankingPlayerKey(entry){
+  return entry.sub ? `s:${entry.sub}` : `n:${entry.name}`;
+}
+
+function insertRankingScore(list, score, name, playerSub){
+  const probe = { name, sub: playerSub };
+  const key = rankingPlayerKey(probe);
+  const existingIndex = list.findIndex(s => rankingPlayerKey(s) === key);
+  if(existingIndex !== -1 && list[existingIndex].score >= score){
     return { list, rank: existingIndex < RANKING_MAX ? existingIndex + 1 : null, changed: false };
   }
+  const others = existingIndex === -1 ? list : list.filter((s, i) => i !== existingIndex);
   let pos = 0;
-  while(pos < list.length && list[pos].score > score) pos++;
+  while(pos < others.length && others[pos].score > score) pos++;
   if(pos >= RANKING_MAX){
     return { list, rank: null, changed: false };
   }
-  const next = list.slice();
-  next.splice(pos, 0, { score, name });
+  const entry = playerSub ? { score, name, sub: playerSub } : { score, name };
+  const next = others.slice();
+  next.splice(pos, 0, entry);
   return { list: next.slice(0, RANKING_MAX), rank: pos + 1, changed: true };
+}
+
+function dedupeRanking(list){
+  const seen = new Set();
+  return list.filter(s => {
+    const key = rankingPlayerKey(s);
+    if(seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function stripSubs(list){
@@ -842,18 +864,18 @@ export class Ranking {
   async getPeriodScores(period){
     if(period === "today" && !isTodayRankingActive()) return [];
     const key = this.periodStorageKey(period);
-    if(!key) return this.scores;
-    return (await this.state.storage.get(key)) || [];
+    if(!key) return stripSubs(this.scores);
+    return stripSubs(dedupeRanking((await this.state.storage.get(key)) || []));
   }
 
-  async addPeriodScore(period, score, name){
+  async addPeriodScore(period, score, name, playerSub){
     const key = this.periodStorageKey(period);
     const current = (await this.state.storage.get(key)) || [];
-    const out = insertRankingScore(current, score, name);
+    const out = insertRankingScore(current, score, name, playerSub);
     if(out.changed){
       await this.state.storage.put(key, out.list);
     }
-    return { rank: out.rank, top20: out.list };
+    return { rank: out.rank, top20: stripSubs(out.list) };
   }
 
   async prunePeriodKeys(){
@@ -879,7 +901,7 @@ export class Ranking {
     if(this.scores) return;
     const stored = await this.state.storage.get("scores");
     const list = Array.isArray(stored) ? stored : [];
-    this.scores = list.map(entry => typeof entry === "object" && entry !== null ? entry : { score: entry, name: "GUEST" });
+    this.scores = dedupeRanking(list.map(entry => typeof entry === "object" && entry !== null ? entry : { score: entry, name: "GUEST" }));
   }
 
   jsonResponse(data, status){
@@ -926,9 +948,12 @@ export class Ranking {
       return this.jsonResponse({ rank: monthRank, top20: stripSubs(monthScores), eventMode: true, month: eventMonth });
     }
 
-    const name = sanitizeRankingName(body.name);
+    const session = body.token ? await resolveUserSession(this.env, body.token) : null;
+    const name = session ? sanitizeRankingName(session.name) : sanitizeRankingName(body.name);
+    const guestId = session ? "" : sanitizeGuestId(body.gid);
+    const playerSub = session ? session.sub : guestId ? `g:${guestId}` : "";
 
-    const totalOut = insertRankingScore(this.scores, score, name);
+    const totalOut = insertRankingScore(this.scores, score, name, playerSub);
     this.scores = totalOut.list;
     if(totalOut.changed){
       await this.state.storage.put("scores", this.scores);
@@ -936,15 +961,15 @@ export class Ranking {
     const rank = totalOut.rank;
 
     await this.prunePeriodKeys();
-    const week = await this.addPeriodScore("week", score, name);
-    const month = await this.addPeriodScore("month", score, name);
-    const today = isTodayRankingActive() ? await this.addPeriodScore("today", score, name) : null;
+    const week = await this.addPeriodScore("week", score, name, playerSub);
+    const month = await this.addPeriodScore("month", score, name, playerSub);
+    const today = isTodayRankingActive() ? await this.addPeriodScore("today", score, name, playerSub) : null;
 
     return this.jsonResponse({
       rank,
-      top20: this.scores,
+      top20: stripSubs(this.scores),
       periods: {
-        total: { rank, top20: this.scores },
+        total: { rank, top20: stripSubs(this.scores) },
         week,
         month,
         ...(today ? { today } : {})
@@ -1009,7 +1034,7 @@ export class Ranking {
               this.scores.splice(idx, 1);
               await this.state.storage.put("scores", this.scores);
             }
-            return new Response(JSON.stringify({ top20: this.scores }), { headers: corsHeaders() });
+            return new Response(JSON.stringify({ top20: stripSubs(this.scores) }), { headers: corsHeaders() });
           }
           const periodKey = this.periodStorageKey(period);
           const list = (await this.state.storage.get(periodKey)) || [];
@@ -1018,7 +1043,7 @@ export class Ranking {
             list.splice(idx, 1);
             await this.state.storage.put(periodKey, list);
           }
-          return new Response(JSON.stringify({ top20: list }), { headers: corsHeaders() });
+          return new Response(JSON.stringify({ top20: stripSubs(list) }), { headers: corsHeaders() });
         }
 
         if(body.action === "getMonthRanking"){
@@ -3874,7 +3899,8 @@ async function route(request, env){
         const forwardBody = {
           score: body.score,
           name: body.name,
-          token: body.token
+          token: body.token,
+          gid: body.gid
         };
         if(force === "event"){
           return new Response(JSON.stringify({ error: "no_event" }), { status: 409, headers: corsHeaders() });
