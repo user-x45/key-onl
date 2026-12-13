@@ -3275,6 +3275,8 @@ const GHOST_RUN_MAX_MS = 106000;
 const GHOST_RECENT_MAX = 300;
 const GHOST_TOP_MAX = 30;
 const GHOST_LIST_SIZE = 10;
+const GHOST_SEARCH_SIZE = 20;
+const GHOST_QUERY_MAX = 12;
 const GHOST_MAX_WORDS = 300;
 const GHOST_MAX_MISSES = 300;
 const GHOST_MIN_WORDS = 3;
@@ -3432,6 +3434,14 @@ function ghostPublicEntry(entry){
   };
 }
 
+function foldGhostName(raw){
+  return String(raw || "")
+    .slice(0, 64)
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u30a1-\u30f6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+}
+
 function pickRandom(list){
   return list[Math.floor(Math.random() * list.length)];
 }
@@ -3553,11 +3563,31 @@ export class GhostBank {
     return this.json({ ok: true, id, rank: rank || null });
   }
 
-  list(){
+  list(body){
+    const query = foldGhostName(body.q).trim().slice(0, GHOST_QUERY_MAX);
+    const minScore = clampInt(body.minScore, 0, 1000);
+    const sort = body.sort === "new" ? "new" : "score";
+    const filtered = query !== "" || minScore > 0 || sort === "new";
+    const better = (a, b) => a.score > b.score || (a.score === b.score && a.miss < b.miss);
+    const newer = (a, b) => a.ts > b.ts;
+    const prefer = sort === "new" ? newer : better;
+    const byPlayer = new Map();
+    for(const entry of this.allEntries()){
+      if(entry.score < GHOST_MIN_WORDS || entry.score < minScore) continue;
+      if(query !== "" && !foldGhostName(entry.name).includes(query)) continue;
+      const current = byPlayer.get(entry.pk);
+      if(!current || prefer(entry, current)) byPlayer.set(entry.pk, entry);
+    }
+    const list = Array.from(byPlayer.values());
+    if(sort === "new"){
+      list.sort((a, b) => b.ts - a.ts);
+    }else{
+      list.sort((a, b) => b.score - a.score || a.miss - b.miss || b.ts - a.ts);
+    }
+    const size = filtered ? GHOST_SEARCH_SIZE : GHOST_LIST_SIZE;
     return this.json({
-      top: this.top.slice(0, GHOST_LIST_SIZE).map(ghostPublicEntry),
-      recent: this.recent.slice(0, 5).map(ghostPublicEntry),
-      total: this.recent.length
+      top: list.slice(0, size).map(ghostPublicEntry),
+      total: list.length
     });
   }
 
@@ -3658,7 +3688,7 @@ export class GhostBank {
     }
     await this.load();
     if(body.action === "submit") return this.submit(body);
-    if(body.action === "list") return this.list();
+    if(body.action === "list") return this.list(body);
     if(body.action === "pick") return this.pick(body);
     return this.json({ error: "unknown action" }, 400);
   }
@@ -3714,6 +3744,10 @@ async function handleGhost(request, env){
     forward.first = body.first;
     forward.recover = body.recover;
     forward.ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  }else if(body.action === "list"){
+    forward.q = body.q;
+    forward.sort = body.sort;
+    forward.minScore = body.minScore;
   }else if(body.action === "pick"){
     forward.pk = session ? `u:${session.sub}` : (guestId ? `g:${guestId}` : "");
     forward.kind = body.kind;
