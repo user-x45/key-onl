@@ -718,7 +718,7 @@ function applyRankResult(rank, result, oppClass){
 
 function applyPracticeResult(rank, play){
   const score = Number(play.score) || 0;
-  if(score < 10 || score > 1000) return "";
+  if(score < 10 || score > 100000) return "";
   const won = play.result === "win";
   if(rank.promo){
     const clear = play.result ? won : Number(play.accuracy) >= 90;
