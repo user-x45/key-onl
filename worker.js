@@ -552,10 +552,6 @@ export class Match {
         }
         return;
       }
-      if(msg.type === "auth"){
-        if(typeof msg.token === "string") (this.tokens ||= {})[role] = msg.token;
-        return;
-      }
       if(!this.wordDeck) return;
 
       const state = this.scores[role];
@@ -583,12 +579,9 @@ export class Match {
       const other = role === "p1" ? "p2" : "p1";
       if(this.players[other]){
         this.ended = true;
-        const settle = this.wordDeck ? this.settleRank({ [role]: "lose", [other]: "win" }) : Promise.resolve({});
-        settle.then(ranks => {
         try{
-          this.players[other].send(JSON.stringify({ type: "opponentLeft", rank: ranks[other] }));
+          this.players[other].send(JSON.stringify({ type: "opponentLeft" }));
         }catch(e){}
-        });
       }
     });
   }
@@ -612,23 +605,7 @@ export class Match {
     this.maybeEnd(true);
   }
 
-  async settleRank(results){
-    try{
-      const tokens = this.tokens || {};
-      const stub = this.env.USER_AUTH.get(this.env.USER_AUTH.idFromName("global"));
-      const res = await stub.fetch(new Request("https://internal/auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "rankMatch", players: ["p1", "p2"].map(r => ({ token: tokens[r] || "", result: results[r] })) })
-      }));
-      const { ranks } = await res.json();
-      return { p1: ranks[0], p2: ranks[1] };
-    }catch(e){
-      return {};
-    }
-  }
-
-  async maybeEnd(force){
+  maybeEnd(force){
     if(this.ended) return;
     const bothFinished = this.scores.p1.finished && this.scores.p2.finished;
     if(!force && !bothFinished) return;
@@ -638,13 +615,10 @@ export class Match {
     const p2 = this.scores.p2;
     const resultFor = (me, opp) => (me.score > opp.score ? "win" : me.score < opp.score ? "lose" : "draw");
 
-    const valid = p1.score <= RANK_SCORE_LIMIT && p2.score <= RANK_SCORE_LIMIT && (p1.score > 0 || p2.score > 0);
-    const ranks = valid ? await this.settleRank({ p1: resultFor(p1, p2), p2: resultFor(p2, p1) }) : {};
     if(this.players.p1){
       try{
         this.players.p1.send(JSON.stringify({
           type: "end",
-          rank: ranks.p1,
           you: { score: p1.score, miss: p1.miss },
           opponent: { score: p2.score, miss: p2.miss },
           result: resultFor(p1, p2)
@@ -655,7 +629,6 @@ export class Match {
       try{
         this.players.p2.send(JSON.stringify({
           type: "end",
-          rank: ranks.p2,
           you: { score: p2.score, miss: p2.miss },
           opponent: { score: p1.score, miss: p1.miss },
           result: resultFor(p2, p1)
@@ -663,77 +636,6 @@ export class Match {
       }catch(e){}
     }
   }
-}
-
-const RANK_CLASSES = ["D", "C", "B", "A", "S", "SS"];
-const RANK_GAIN = [40, 35, 30, 25, 20, 15];
-const RANK_LOSS = [0, 15, 20, 25, 30, 30];
-const RANK_SCORE_LIMIT = 200;
-
-function ensureRank(user){
-  if(user.rank) return user.rank;
-  const scores = Object.keys(user.highScores || {}).length;
-  const plays = (user.playRecords || []).length;
-  const rank = { c: 0, s: 3, p: 0, promo: null, badge: "" };
-  if(scores || plays){
-    rank.c = plays >= 20 || scores >= 5 ? 2 : 1;
-    rank.badge = "初代ドライバー";
-  }
-  user.rank = rank;
-  return rank;
-}
-
-function applyRankResult(rank, result, oppClass){
-  if(result === "draw") return "";
-  const win = result === "win";
-  if(rank.promo){
-    rank.promo[win ? "w" : "l"]++;
-    if(rank.promo.w >= 2){
-      Object.assign(rank, { c: rank.c + 1, s: 3, p: 0, promo: null });
-      return "up";
-    }
-    if(rank.promo.l >= 2){
-      Object.assign(rank, { p: 70, promo: null });
-      return "fail";
-    }
-    return "";
-  }
-  const diff = Math.max(-2, Math.min(2, oppClass - rank.c)) * 5;
-  if(!win){
-    const loss = RANK_LOSS[rank.c];
-    rank.p = Math.max(0, rank.p - (loss ? Math.max(5, loss - diff) : 0));
-    return "";
-  }
-  rank.p += Math.max(5, RANK_GAIN[rank.c] + diff);
-  if(rank.c === 5 || rank.p < 100) return "";
-  if(rank.s > 1){
-    rank.s--;
-    rank.p -= 100;
-    return "step";
-  }
-  rank.p = 100;
-  rank.promo = { w: 0, l: 0 };
-  return "promo";
-}
-
-function applyPracticeResult(rank, play){
-  const score = Number(play.score) || 0;
-  if(score < 10 || score > 100000) return "";
-  const won = play.result === "win";
-  if(rank.promo){
-    const clear = play.result ? won : Number(play.accuracy) >= 90;
-    return clear ? applyRankResult(rank, "win", rank.c) : "";
-  }
-  rank.p += won ? 20 : 10;
-  if(rank.c === 5 || rank.p < 100) return "";
-  if(rank.s > 1){
-    rank.s--;
-    rank.p -= 100;
-    return "step";
-  }
-  rank.p = 100;
-  rank.promo = { w: 0, l: 0 };
-  return "promo";
 }
 
 const RANKING_MAX = 20;
@@ -1626,7 +1528,6 @@ export class UserAuth {
         return new Response(JSON.stringify({ error: "invalid_score" }), { status: 400, headers: corsHeaders() });
       }
       const key = `highScore_${mode}_${level}`;
-      ensureRank(user);
       if(!user.highScores) user.highScores = {};
       const current = user.highScores[key] || 0;
       if(score > current){
@@ -1704,45 +1605,6 @@ export class UserAuth {
       return new Response(JSON.stringify({ ok: true, displaySettings }), { headers: corsHeaders() });
     }
 
-    if(body.action === "rankPlay"){
-      const s = this.sessions[body.token];
-      const user = s && s.expires >= Date.now() ? this.users[s.sub] : null;
-      if(!user) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
-      const rank = ensureRank(user);
-      let event = "";
-      if(Date.now() - (user.rankPlayAt || 0) >= 50000){
-        user.rankPlayAt = Date.now();
-        event = applyPracticeResult(rank, body.play || {});
-      }
-      await this.state.storage.put("users", this.users);
-      return new Response(JSON.stringify({ rank: { ...rank, event } }), { headers: corsHeaders() });
-    }
-
-    if(body.action === "getRank" || body.action === "rankMatch"){
-      const find = token => {
-        const s = this.sessions[token];
-        return s && s.expires >= Date.now() ? this.users[s.sub] : null;
-      };
-      if(body.action === "getRank"){
-        const user = find(body.token);
-        if(!user) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
-        const fresh = !user.rank;
-        const rank = ensureRank(user);
-        if(fresh) await this.state.storage.put("users", this.users);
-        return new Response(JSON.stringify({ rank }), { headers: corsHeaders() });
-      }
-      const users = body.players.map(p => find(p.token));
-      const classes = users.map(u => u ? ensureRank(u).c : null);
-      const same = users[0] && users[0] === users[1];
-      const out = users.map((u, i) => {
-        if(!u || same) return null;
-        const event = applyRankResult(u.rank, body.players[i].result, classes[1 - i] ?? u.rank.c);
-        return { ...u.rank, event };
-      });
-      await this.state.storage.put("users", this.users);
-      return new Response(JSON.stringify({ ranks: out }), { headers: corsHeaders() });
-    }
-
     if(body.action === "addPlayRecord"){
       const entry = this.sessions[body.token];
       if(!entry || entry.expires < Date.now()){
@@ -1755,7 +1617,6 @@ export class UserAuth {
       if(!isValidModeLevel(body.mode, body.level)){
         return new Response(JSON.stringify({ error: "invalid_mode" }), { status: 400, headers: corsHeaders() });
       }
-      ensureRank(user);
       if(!user.playRecords) user.playRecords = [];
       const record = {
         mode: body.mode,
@@ -2074,25 +1935,7 @@ async function handleAuth(request, env){
   const authId = env.USER_AUTH.idFromName("global");
   const authStub = env.USER_AUTH.get(authId);
 
-  if(body.action === "rankPlay"){
-      const res = await authStub.fetch(new Request("https://internal/auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "rankPlay", token: body.token, play: body.play })
-      }));
-      return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
-    }
-
-    if(body.action === "getRank"){
-      const res = await authStub.fetch(new Request("https://internal/auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "getRank", token: body.token })
-      }));
-      return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
-    }
-
-    if(body.action === "login"){
+  if(body.action === "login"){
     if(body.provider === "x"){
       const userData = await verifyXAuthCode(body.code, body.codeVerifier, body.redirectUri, env);
       if(!userData){
