@@ -716,6 +716,26 @@ function applyRankResult(rank, result, oppClass){
   return "promo";
 }
 
+function applyPracticeResult(rank, play){
+  const score = Number(play.score) || 0;
+  if(score < 10 || score > 1000) return "";
+  const won = play.result === "win";
+  if(rank.promo){
+    const clear = play.result ? won : Number(play.accuracy) >= 90;
+    return clear ? applyRankResult(rank, "win", rank.c) : "";
+  }
+  rank.p += won ? 20 : 10;
+  if(rank.c === 5 || rank.p < 100) return "";
+  if(rank.s > 1){
+    rank.s--;
+    rank.p -= 100;
+    return "step";
+  }
+  rank.p = 100;
+  rank.promo = { w: 0, l: 0 };
+  return "promo";
+}
+
 const RANKING_MAX = 20;
 const RANKING_MODES = ["hiragana", "katakana", "sentence"];
 const RANKING_LEVELS = ["beginner", "intermediate", "advanced"];
@@ -1684,6 +1704,20 @@ export class UserAuth {
       return new Response(JSON.stringify({ ok: true, displaySettings }), { headers: corsHeaders() });
     }
 
+    if(body.action === "rankPlay"){
+      const s = this.sessions[body.token];
+      const user = s && s.expires >= Date.now() ? this.users[s.sub] : null;
+      if(!user) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+      const rank = ensureRank(user);
+      let event = "";
+      if(Date.now() - (user.rankPlayAt || 0) >= 50000){
+        user.rankPlayAt = Date.now();
+        event = applyPracticeResult(rank, body.play || {});
+      }
+      await this.state.storage.put("users", this.users);
+      return new Response(JSON.stringify({ rank: { ...rank, event } }), { headers: corsHeaders() });
+    }
+
     if(body.action === "getRank" || body.action === "rankMatch"){
       const find = token => {
         const s = this.sessions[token];
@@ -2040,7 +2074,16 @@ async function handleAuth(request, env){
   const authId = env.USER_AUTH.idFromName("global");
   const authStub = env.USER_AUTH.get(authId);
 
-  if(body.action === "getRank"){
+  if(body.action === "rankPlay"){
+      const res = await authStub.fetch(new Request("https://internal/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rankPlay", token: body.token, play: body.play })
+      }));
+      return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
+    }
+
+    if(body.action === "getRank"){
       const res = await authStub.fetch(new Request("https://internal/auth", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
