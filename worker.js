@@ -1157,6 +1157,35 @@ const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const REGISTER_MAX_PER_IP = 10;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 const LIMIT_RETENTION_MS = 60 * 60 * 1000;
+const EMAIL_CODE_MAX_TRIES = 5;
+const EMAIL_COOLDOWN_MS = 60 * 1000;
+const EMAIL_MAX_PER_ADDRESS = 5;
+const EMAIL_MAX_PER_DAY = 280;
+
+function normalizeEmail(value){
+  const email = String(value || "").trim().toLowerCase();
+  return email.length <= 254 && /^[^\s@<>",;]+@[^\s@<>",;]+\.[a-z0-9-]{2,}$/.test(email) ? email : "";
+}
+
+async function hashEmailCode(token, code){
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${token}:${code}`));
+  return b64urlEncode(new Uint8Array(bytes));
+}
+
+async function sendMail(env, to, subject, text){
+  if(!env.BREVO_API_KEY) return false;
+  try{
+    const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ sender: { name: "S-Typing", email: env.MAIL_FROM }, to: [{ email: to }], subject, textContent: text })
+    });
+    if(!res.ok) console.log("brevo", res.status, await res.text());
+    return res.ok;
+  }catch(e){
+    return false;
+  }
+}
 
 function isValidUserId(id){
   return typeof id === "string" && USER_ID_RE.test(id);
@@ -1279,15 +1308,17 @@ export class UserAuth {
     this.sessions = null;
     this.pending = null;
     this.limits = null;
+    this.codes = null;
   }
 
   async load(){
-    if(this.users && this.sessions && this.pending && this.limits) return;
-    const stored = await this.state.storage.get(["users", "sessions", "pending", "limits"]);
+    if(this.users && this.sessions && this.pending && this.limits && this.codes) return;
+    const stored = await this.state.storage.get(["users", "sessions", "pending", "limits", "codes"]);
     this.users = stored.get("users") || {};
     this.sessions = stored.get("sessions") || {};
     this.pending = stored.get("pending") || {};
     this.limits = stored.get("limits") || {};
+    this.codes = stored.get("codes") || {};
   }
 
   lockRemainingSeconds(key){
@@ -1307,6 +1338,94 @@ export class UserAuth {
     this.limits[key] = entry;
   }
 
+  findSubByEmail(email){
+    return Object.keys(this.users).find(sub => this.users[sub].email === email) || "";
+  }
+
+  reply(data, status = 200){
+    return new Response(JSON.stringify(data), { status, headers: corsHeaders() });
+  }
+
+  async emailStart(body){
+    const purpose = body.action === "emailResetStart" ? "reset" : "register";
+    const email = normalizeEmail(body.email);
+    const password = body.password;
+    if(!email) return this.reply({ error: "invalid_email" }, 400);
+    if(!isValidPassword(password)) return this.reply({ error: "invalid_password" }, 400);
+    const local = email.split("@")[0];
+    if(isWeakPassword(password, local.length >= 4 ? local : "")) return this.reply({ error: "weak_password" }, 400);
+    const ipKey = `register-ip:${String(body.ip || "unknown").slice(0, 64)}`;
+    const coolKey = `mail-cool:${email}`;
+    const addressKey = `mail-address:${email}`;
+    const locked = Math.max(...[ipKey, coolKey, addressKey].map(k => this.lockRemainingSeconds(k)));
+    if(locked > 0) return this.reply({ error: "locked", retryAfterSeconds: locked }, 429);
+    const day = new Date().toISOString().slice(0, 10);
+    let sent = await this.state.storage.get("mailDay");
+    if(!sent || sent.day !== day) sent = { day, count: 0 };
+    if(sent.count >= EMAIL_MAX_PER_DAY) return this.reply({ error: "mail_limit" }, 429);
+    sent.count += 1;
+    this.recordHit(ipKey, REGISTER_MAX_PER_IP, REGISTER_WINDOW_MS);
+    this.recordHit(addressKey, EMAIL_MAX_PER_ADDRESS, REGISTER_WINDOW_MS);
+    this.limits[coolKey] = { count: 1, firstAt: Date.now(), lockUntil: Date.now() + EMAIL_COOLDOWN_MS };
+    await this.state.storage.put({ mailDay: sent, limits: this.limits });
+
+    const sub = this.findSubByEmail(email);
+    const usable = purpose === "register" ? !sub : Boolean(sub);
+    const verifyToken = crypto.randomUUID();
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+    const record = await createPasswordRecord(password);
+    for(const token of Object.keys(this.codes)){
+      if(this.codes[token].email === email) delete this.codes[token];
+    }
+    this.codes[verifyToken] = { email, purpose, usable, salt: record.salt, hash: record.hash, codeHash: await hashEmailCode(verifyToken, code), tries: 0, expires: Date.now() + PENDING_TOKEN_TTL_MS };
+    await this.state.storage.put("codes", this.codes);
+
+    let ok = true;
+    const footer = "\n\n心当たりがない場合は、このメールを破棄してください。\nこのメールには返信できません。";
+    if(usable){
+      ok = await sendMail(this.env, email, "【S-Typing】認証コード", `認証コード: ${code}\n\n10分以内に入力してください。${footer}`);
+    }else if(purpose === "register"){
+      ok = await sendMail(this.env, email, "【S-Typing】登録済みのお知らせ", `このメールアドレスはすでに登録されています。ログインするか、パスワードの再設定をご利用ください。${footer}`);
+    }
+    if(!ok) return this.reply({ error: "mail_failed" }, 502);
+    return this.reply({ verifyToken });
+  }
+
+  async emailVerify(body){
+    const token = String(body.verifyToken || "");
+    const entry = Object.hasOwn(this.codes, token) ? this.codes[token] : null;
+    if(!entry || entry.expires < Date.now()) return this.reply({ error: "code_expired" }, 400);
+    const codeHash = await hashEmailCode(token, String(body.code || ""));
+    if(!entry.usable || codeHash !== entry.codeHash){
+      entry.tries += 1;
+      const expired = entry.tries >= EMAIL_CODE_MAX_TRIES;
+      if(expired) delete this.codes[token];
+      await this.state.storage.put("codes", this.codes);
+      return this.reply({ error: expired ? "code_expired" : "invalid_code" }, 400);
+    }
+    delete this.codes[token];
+    await this.state.storage.put("codes", this.codes);
+    let sub = this.findSubByEmail(entry.email);
+    if(entry.purpose === "register"){
+      if(sub) return this.reply({ error: "email_taken" }, 409);
+      const pendingToken = crypto.randomUUID();
+      this.pending[pendingToken] = { sub: `email:${crypto.randomUUID()}`, email: entry.email, salt: entry.salt, hash: entry.hash, expires: Date.now() + PENDING_TOKEN_TTL_MS };
+      await this.state.storage.put("pending", this.pending);
+      return this.reply({ pendingToken });
+    }
+    if(!sub) return this.reply({ error: "code_expired" }, 400);
+    const user = this.users[sub];
+    user.passSalt = entry.salt;
+    user.passHash = entry.hash;
+    for(const t of Object.keys(this.sessions)){
+      if(this.sessions[t].sub === sub) delete this.sessions[t];
+    }
+    delete this.limits[`login-id:${entry.email}`];
+    const session = this.issueSession(sub);
+    await this.state.storage.put({ users: this.users, sessions: this.sessions, limits: this.limits });
+    return this.reply({ token: session, name: user.name, inputMode: user.inputMode || null, displaySettings: user.displaySettings || null, avatar: user.avatar || null, titles: user.titles || null });
+  }
+
   issueSession(sub){
     const token = crypto.randomUUID();
     this.sessions[token] = { sub, expires: Date.now() + LOGIN_SESSION_TTL_MS };
@@ -1320,6 +1439,9 @@ export class UserAuth {
     }
     for(const token of Object.keys(this.pending)){
       if(this.pending[token].expires < now) delete this.pending[token];
+    }
+    for(const token of Object.keys(this.codes)){
+      if(this.codes[token].expires < now) delete this.codes[token];
     }
     for(const key of Object.keys(this.limits)){
       const entry = this.limits[key];
@@ -1401,16 +1523,27 @@ export class UserAuth {
       return new Response(JSON.stringify({ pendingToken }), { headers: corsHeaders() });
     }
 
-    if(body.action === "idLogin"){
-      const { id, password } = body;
+    if(body.action === "emailRegisterStart" || body.action === "emailResetStart"){
+      return this.emailStart(body);
+    }
+
+    if(body.action === "emailVerify"){
+      return this.emailVerify(body);
+    }
+
+    if(body.action === "idLogin" || body.action === "emailLogin"){
+      const { password } = body;
+      const byEmail = body.action === "emailLogin";
+      const id = byEmail ? normalizeEmail(body.email) : body.id;
+      const validId = byEmail ? Boolean(id) : isValidUserId(id);
       const ip = String(body.ip || "unknown").slice(0, 64);
-      const idKey = `login-id:${isValidUserId(id) ? id : "invalid"}`;
+      const idKey = `login-id:${validId ? id : "invalid"}`;
       const ipKey = `login-ip:${ip}`;
       const locked = Math.max(this.lockRemainingSeconds(idKey), this.lockRemainingSeconds(ipKey));
       if(locked > 0){
         return new Response(JSON.stringify({ error: "locked", retryAfterSeconds: locked }), { status: 429, headers: corsHeaders() });
       }
-      const sub = isValidUserId(id) ? `id:${id}` : "";
+      const sub = !validId ? "" : byEmail ? this.findSubByEmail(id) : `id:${id}`;
       const user = sub ? this.users[sub] : null;
       let ok = false;
       if(typeof password === "string" && password.length <= PASSWORD_MAX_LENGTH){
@@ -1444,6 +1577,11 @@ export class UserAuth {
       const cleanName = (name || "").trim().slice(0, 6) || "GUEST";
       const newUser = { name: cleanName, highScores: {} };
       if(entry.hash){
+        if(entry.email && this.findSubByEmail(entry.email)){
+          delete this.pending[pendingToken];
+          await this.state.storage.put("pending", this.pending);
+          return this.reply({ error: "email_taken" }, 409);
+        }
         if(this.users[entry.sub]){
           delete this.pending[pendingToken];
           await this.state.storage.put("pending", this.pending);
@@ -1451,6 +1589,7 @@ export class UserAuth {
         }
         newUser.passSalt = entry.salt;
         newUser.passHash = entry.hash;
+        if(entry.email) newUser.email = entry.email;
       }
       if(guest !== undefined){
         importGuestData(newUser, guest);
@@ -2019,6 +2158,16 @@ async function handleAuth(request, env){
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: body.action, id: body.id, password: body.password, ip })
+    }));
+    return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
+  }
+
+  if(["emailRegisterStart", "emailResetStart", "emailVerify", "emailLogin"].includes(body.action)){
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const res = await authStub.fetch(new Request("https://internal/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: body.action, email: body.email, password: body.password, verifyToken: body.verifyToken, code: body.code, ip })
     }));
     return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
   }
