@@ -1887,6 +1887,7 @@ export class UserAuth {
       const list = Object.keys(this.users).map(sub => ({
         sub,
         name: this.users[sub].name,
+        email: this.users[sub].email || null,
         avatar: this.users[sub].avatar || null,
         highScores: this.users[sub].highScores || {}
       }));
