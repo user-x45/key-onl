@@ -693,15 +693,26 @@ function parseNameVerdict(result){
   return null;
 }
 
+async function runNameModel(env, payload){
+  if(env.AI) return env.AI.run(NAME_CHECK_MODEL, payload);
+  const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/ai/run/${NAME_CHECK_MODEL}`, {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${env.CF_API_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if(!res.ok) throw new Error(`workers ai rest ${res.status}`);
+  return res.json();
+}
+
 async function checkNameAllowed(env, rawName){
   const name = normalizeNameForCheck(rawName);
   if(name.length === 0 || name === "GUEST") return { ok: true };
-  if(!env.AI) return { ok: false, error: "name_check_failed" };
+  if(!env.AI && !(env.CF_API_TOKEN && env.CF_ACCOUNT_ID)) return { ok: false, error: "name_check_failed" };
   if(nameCheckCache.has(name)){
     return nameCheckCache.get(name) ? { ok: true } : { ok: false, error: "name_blocked" };
   }
   try{
-    const result = await env.AI.run(NAME_CHECK_MODEL, {
+    const result = await runNameModel(env, {
       messages: [
         { role: "system", content: NAME_CHECK_SYSTEM_PROMPT },
         { role: "user", content: `プレイヤー名: ${JSON.stringify(name)}` }
@@ -980,6 +991,8 @@ export class Ranking {
   }
 
   async fetch(request){
+    if(isExportRequest(request)) return exportStorage(this.state);
+    if(isImportRequest(request)) return importStorage(this.state, request);
     if(request.method === "OPTIONS"){
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -1110,6 +1123,8 @@ export class EventSettings {
   }
 
   async fetch(request){
+    if(isExportRequest(request)) return exportStorage(this.state);
+    if(isImportRequest(request)) return importStorage(this.state, request);
     if(request.method === "OPTIONS"){
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -1450,6 +1465,8 @@ export class UserAuth {
   }
 
   async fetch(request){
+    if(isExportRequest(request)) return exportStorage(this.state);
+    if(isImportRequest(request)) return importStorage(this.state, request);
     if(request.method === "OPTIONS"){
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -2347,6 +2364,8 @@ export class PlayLog {
   }
 
   async fetch(request){
+    if(isExportRequest(request)) return exportStorage(this.state);
+    if(isImportRequest(request)) return importStorage(this.state, request);
     if(request.method === "OPTIONS"){
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -2878,6 +2897,8 @@ export class AdminAuth {
   }
 
   async fetch(request){
+    if(isExportRequest(request)) return exportStorage(this.state);
+    if(isImportRequest(request)) return importStorage(this.state, request);
     if(request.method === "OPTIONS"){
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -3854,6 +3875,8 @@ export class GhostBank {
   }
 
   async fetch(request){
+    if(isExportRequest(request)) return exportStorage(this.state);
+    if(isImportRequest(request)) return importStorage(this.state, request);
     if(request.method === "OPTIONS"){
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
@@ -3940,10 +3963,92 @@ async function handleGhost(request, env){
   }));
 }
 
+function isExportRequest(request){
+  const u = new URL(request.url);
+  return request.method === "POST" && u.hostname === "internal" && u.pathname === "/__export";
+}
+
+async function exportStorage(state){
+  const out = {};
+  const map = await state.storage.list();
+  for(const [k, v] of map) out[k] = v;
+  return new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json" } });
+}
+
+function isImportRequest(request){
+  const u = new URL(request.url);
+  return request.method === "POST" && u.hostname === "internal" && u.pathname === "/__import";
+}
+
+async function importStorage(state, request){
+  const data = await request.json();
+  await state.storage.deleteAll();
+  const keys = Object.keys(data);
+  for(let i = 0; i < keys.length; i += 100){
+    const chunk = {};
+    for(const k of keys.slice(i, i + 100)) chunk[k] = data[k];
+    await state.storage.put(chunk);
+  }
+  return new Response(JSON.stringify({ ok: true, keys: keys.length }), { headers: { "Content-Type": "application/json" } });
+}
+
+async function handleImport(request, env){
+  if(request.method !== "POST") return new Response("method not allowed", { status: 405 });
+  const key = request.headers.get("X-Export-Key");
+  if(!env.EXPORT_KEY || !key || !(await secretEquals(key, env.EXPORT_KEY))){
+    return new Response("unauthorized", { status: 401 });
+  }
+  const all = await request.json();
+  const report = {};
+  for(const id of Object.keys(all)){
+    const [binding, name] = id.split("|");
+    const ns = env[binding];
+    if(!ns || !["USER_AUTH","ADMIN_AUTH","EVENT_SETTINGS","PLAY_LOG","RANKING","GHOST_BANK"].includes(binding)) continue;
+    const stub = ns.get(ns.idFromName(name));
+    const res = await stub.fetch(new Request("https://internal/__import", { method: "POST", body: JSON.stringify(all[id]) }));
+    report[id] = (await res.json()).keys;
+  }
+  return new Response(JSON.stringify({ ok: true, imported: report }), { headers: { "Content-Type": "application/json" } });
+}
+
+async function handleExport(request, env){
+  if(request.method !== "GET") return new Response("method not allowed", { status: 405 });
+  const key = request.headers.get("X-Export-Key");
+  if(!env.EXPORT_KEY || !key || !(await secretEquals(key, env.EXPORT_KEY))){
+    return new Response("unauthorized", { status: 401 });
+  }
+  const targets = [
+    ["USER_AUTH", "global"], ["ADMIN_AUTH", "global"], ["EVENT_SETTINGS", "global"], ["PLAY_LOG", "global"]
+  ];
+  for(const mode of RANKING_MODES){
+    for(const level of RANKING_LEVELS){
+      targets.push(["RANKING", `${mode}:${level}`]);
+      targets.push(["GHOST_BANK", `${mode}:${level}`]);
+    }
+  }
+  const result = {};
+  for(const [binding, name] of targets){
+    const ns = env[binding];
+    if(!ns) continue;
+    const stub = ns.get(ns.idFromName(name));
+    const res = await stub.fetch(new Request("https://internal/__export", { method: "POST" }));
+    result[`${binding}|${name}`] = await res.json();
+  }
+  return new Response(JSON.stringify(result), { headers: { "Content-Type": "application/json" } });
+}
+
 const RANKING_EDGE_TTL_SECONDS = 10;
 
 async function route(request, env){
     const url = new URL(request.url);
+
+    if(url.pathname === "/__export"){
+      return handleExport(request, env);
+    }
+
+    if(url.pathname === "/__import"){
+      return handleImport(request, env);
+    }
 
     if(url.pathname === "/admin"){
       return handleAdmin(request, env);
