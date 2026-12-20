@@ -1359,6 +1359,11 @@ export class UserAuth {
     const addressKey = `mail-address:${email}`;
     const locked = Math.max(...[ipKey, coolKey, addressKey].map(k => this.lockRemainingSeconds(k)));
     if(locked > 0) return this.reply({ error: "locked", retryAfterSeconds: locked }, 429);
+    if(purpose === "register" && this.findSubByEmail(email)){
+      this.recordHit(ipKey, REGISTER_MAX_PER_IP, REGISTER_WINDOW_MS);
+      await this.state.storage.put({ limits: this.limits });
+      return this.reply({ error: "email_taken" }, 409);
+    }
     const day = new Date().toISOString().slice(0, 10);
     let sent = await this.state.storage.get("mailDay");
     if(!sent || sent.day !== day) sent = { day, count: 0 };
