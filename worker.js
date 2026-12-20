@@ -1178,7 +1178,7 @@ async function sendMail(env, to, subject, text){
     const res = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ sender: { name: "S-Typing", email: env.MAIL_FROM }, to: [{ email: to }], subject, textContent: text })
+      body: JSON.stringify({ sender: { name: "シンプルタイピング", email: env.MAIL_FROM }, to: [{ email: to }], subject, textContent: text })
     });
     if(!res.ok) console.log("brevo", res.status, await res.text());
     return res.ok;
@@ -1383,9 +1383,9 @@ export class UserAuth {
     let ok = true;
     const footer = "\n\n心当たりがない場合は、このメールを破棄してください。\nこのメールには返信できません。";
     if(usable){
-      ok = await sendMail(this.env, email, "【S-Typing】認証コード", `認証コード: ${code}\n\n10分以内に入力してください。${footer}`);
+      ok = await sendMail(this.env, email, "【シンプルタイピング】認証コード", `認証コード: ${code}\n\n10分以内に入力してください。${footer}`);
     }else if(purpose === "register"){
-      ok = await sendMail(this.env, email, "【S-Typing】登録済みのお知らせ", `このメールアドレスはすでに登録されています。ログインするか、パスワードの再設定をご利用ください。${footer}`);
+      ok = await sendMail(this.env, email, "【シンプルタイピング】登録済みのお知らせ", `このメールアドレスはすでに登録されています。ログインするか、パスワードの再設定をご利用ください。${footer}`);
     }
     if(!ok) return this.reply({ error: "mail_failed" }, 502);
     return this.reply({ verifyToken });
