@@ -793,7 +793,7 @@ function insertRankingScore(list, score, name, playerSub){
     ? list.findIndex(s => rankingPlayerKey(s) === key)
     : list.findIndex(s => !s.sub && s.score === score && s.name === name);
   if(existingIndex !== -1 && (!key || list[existingIndex].score >= score)){
-    return { list, rank: existingIndex < RANKING_MAX ? existingIndex + 1 : null, changed: false };
+    return { list, rank: key ? null : (existingIndex < RANKING_MAX ? existingIndex + 1 : null), changed: false };
   }
   const others = existingIndex === -1 ? list : list.filter((s, i) => i !== existingIndex);
   let pos = 0;
