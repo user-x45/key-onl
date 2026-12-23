@@ -348,6 +348,9 @@ export class FriendRoom {
     ws.addEventListener("close", () => {
       if(this[role] === entry){
         this[role] = null;
+        if(role === "host" && !this.matched && !this.closed){
+          this.forceClose();
+        }
       }
     });
 
