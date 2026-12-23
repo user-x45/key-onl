@@ -270,6 +270,10 @@ export class FriendRoom {
         await this.forceClose();
         return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
       }
+      if(body.action === "status"){
+        const alive = !!this.host && !this.matched && !this.closed && this.expiresAt !== null && Date.now() < this.expiresAt;
+        return new Response(JSON.stringify({ alive }), { headers: corsHeaders() });
+      }
       return new Response("bad request", { status: 400 });
     }
 
@@ -4154,7 +4158,33 @@ async function route(request, env){
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "nearby", ipHash })
       }));
-      return new Response(await res.text(), { headers: noStore });
+      let rooms = [];
+      try{
+        rooms = (await res.json()).rooms || [];
+      }catch(e){
+        rooms = [];
+      }
+      const checked = await Promise.all(rooms.map(async (room) => {
+        try{
+          const roomStub = env.FRIEND_ROOM.get(env.FRIEND_ROOM.idFromName(room.code));
+          const statusRes = await roomStub.fetch(new Request("https://internal/friend-room", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "status" })
+          }));
+          const status = await statusRes.json();
+          if(status.alive === false){
+            await regStub.fetch(new Request("https://internal/registry", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "unregister", code: room.code })
+            }));
+            return null;
+          }
+        }catch(e){}
+        return room;
+      }));
+      return new Response(JSON.stringify({ rooms: checked.filter(Boolean) }), { headers: noStore });
     }
 
     if(url.pathname.startsWith("/friend/")){
