@@ -168,6 +168,24 @@ export class Lobby {
 
 const FRIEND_ROOM_TTL_MS = 600000;
 
+function expandIpv6(ip){
+  const halves = ip.split("::");
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length > 1 && halves[1] ? halves[1].split(":") : [];
+  const fill = halves.length > 1 ? Math.max(0, 8 - head.length - tail.length) : 0;
+  const groups = head.concat(new Array(fill).fill("0"), tail);
+  return groups.map(g => g.toLowerCase().padStart(4, "0"));
+}
+
+function networkKey(request){
+  const ip = String(request.headers.get("CF-Connecting-IP") || "").trim();
+  if(!ip) return "";
+  if(ip.includes(":")){
+    return "v6:" + expandIpv6(ip).slice(0, 4).join(":");
+  }
+  return "v4:" + ip;
+}
+
 export class FriendRoom {
   constructor(state, env){
     this.state = state;
@@ -193,7 +211,7 @@ export class FriendRoom {
     await this.state.storage.put("room", { expiresAt: this.expiresAt, closed: this.closed, matched: this.matched, code: this.code });
   }
 
-  async registerCode(mode, level){
+  async registerCode(mode, level, info){
     if(!this.code || !this.env.FRIEND_REGISTRY) return;
     const regId = this.env.FRIEND_REGISTRY.idFromName("global");
     const regStub = this.env.FRIEND_REGISTRY.get(regId);
@@ -201,7 +219,17 @@ export class FriendRoom {
       await regStub.fetch(new Request("https://internal/registry", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "register", code: this.code, expiresAt: this.expiresAt, mode, level })
+        body: JSON.stringify({
+          action: "register",
+          code: this.code,
+          expiresAt: this.expiresAt,
+          mode,
+          level,
+          ipKey: info.ipKey,
+          name: info.name,
+          avatar: info.avatar,
+          title: info.title
+        })
       }));
     }catch(e){}
   }
@@ -294,7 +322,6 @@ export class FriendRoom {
       this.expiresAt = Date.now() + FRIEND_ROOM_TTL_MS;
       await this.persist();
       await this.state.storage.setAlarm(this.expiresAt);
-      await this.registerCode(mode, level);
     }
     if(this.closed || Date.now() >= this.expiresAt){
       return new Response("expired", { status: 410 });
@@ -303,6 +330,9 @@ export class FriendRoom {
     const name = String(url.searchParams.get("name") || "GUEST").trim().slice(0, 6) || "GUEST";
     const avatar = sanitizeAvatar(url.searchParams.get("avatar"));
     const title = sanitizeTitleId(url.searchParams.get("title"));
+    if(role === "host" && !this.matched){
+      await this.registerCode(mode, level, { ipKey: networkKey(request), name, avatar, title });
+    }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
@@ -323,6 +353,9 @@ export class FriendRoom {
     ws.addEventListener("close", () => {
       if(this[role] === entry){
         this[role] = null;
+        if(role === "host" && !this.matched && !this.closed){
+          this.unregisterCode();
+        }
       }
     });
 
@@ -415,7 +448,11 @@ export class FriendRegistry {
         createdAt: existing ? existing.createdAt : Date.now(),
         expiresAt: body.expiresAt,
         mode: body.mode,
-        level: body.level
+        level: body.level,
+        ipKey: typeof body.ipKey === "string" ? body.ipKey : "",
+        name: typeof body.name === "string" ? body.name : "",
+        avatar: typeof body.avatar === "string" ? body.avatar : "",
+        title: typeof body.title === "string" ? body.title : ""
       };
       await this.state.storage.put("codes", this.codes);
       return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
@@ -428,9 +465,34 @@ export class FriendRegistry {
     }
 
     if(body.action === "list"){
-      const list = Object.keys(this.codes).map(code => ({ code, ...this.codes[code] }));
+      const list = Object.keys(this.codes).map(code => {
+        const { ipKey, ...rest } = this.codes[code];
+        return { code, ...rest };
+      });
       list.sort((a, b) => b.createdAt - a.createdAt);
       return new Response(JSON.stringify({ codes: list }), { headers: corsHeaders() });
+    }
+
+    if(body.action === "nearby"){
+      const key = typeof body.ipKey === "string" ? body.ipKey : "";
+      const rooms = [];
+      if(key){
+        for(const code of Object.keys(this.codes)){
+          const entry = this.codes[code];
+          if(entry.ipKey !== key) continue;
+          rooms.push({
+            code,
+            name: entry.name || "",
+            avatar: entry.avatar || "",
+            title: entry.title || "",
+            mode: entry.mode,
+            level: entry.level,
+            createdAt: entry.createdAt
+          });
+        }
+      }
+      rooms.sort((a, b) => b.createdAt - a.createdAt);
+      return new Response(JSON.stringify({ rooms: rooms.slice(0, 20) }), { headers: corsHeaders() });
     }
 
     return new Response(JSON.stringify({ error: "unknown action" }), { status: 400, headers: corsHeaders() });
@@ -4083,6 +4145,25 @@ async function route(request, env){
       const id = env.LOBBY.idFromName(`${mode}:${level}`);
       const stub = env.LOBBY.get(id);
       return stub.fetch(request);
+    }
+
+    if(url.pathname === "/friend-nearby"){
+      if(request.method === "OPTIONS"){
+        return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+      if(request.method !== "GET"){
+        return new Response("method not allowed", { status: 405, headers: corsHeaders() });
+      }
+      if(!env.FRIEND_REGISTRY){
+        return new Response(JSON.stringify({ rooms: [] }), { headers: { ...corsHeaders(), "Cache-Control": "no-store" } });
+      }
+      const regStub = env.FRIEND_REGISTRY.get(env.FRIEND_REGISTRY.idFromName("global"));
+      const regRes = await regStub.fetch(new Request("https://internal/registry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "nearby", ipKey: networkKey(request) })
+      }));
+      return new Response(await regRes.text(), { headers: { ...corsHeaders(), "Cache-Control": "no-store" } });
     }
 
     if(url.pathname.startsWith("/friend/")){
