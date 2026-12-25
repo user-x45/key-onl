@@ -3260,6 +3260,10 @@ async function handlePasskeyAdmin(body, request, env, authStub){
 const CONTACT_MAX = 500;
 const CONTACT_PER_HOUR = 5;
 const CONTACT_TYPES = ["opinion", "bug", "delete", "other"];
+const CONTACT_DELETE_TARGETS = ["account", "ranking", "ghost", "other"];
+const CONTACT_BUG_DEVICES = ["Chromebook", "iPad", "Windows 10 / 11", "macOS", "iPhone", "Android（スマホ・タブレット）", "その他", "わからない"];
+const CONTACT_BUG_TYPES = ["表示されない", "操作できない", "遅い・止まる", "表示が崩れる", "記録・ランキング", "対戦・ゴースト", "音", "その他"];
+const CONTACT_BUG_FREQUENCIES = ["always", "sometimes", "once", "unknown"];
 
 export class ContactBox {
   constructor(state){
@@ -3332,11 +3336,25 @@ async function handleContact(request, env){
     name: text(body && body.name, 20),
     login: text(body && body.login, 20),
     account: text(body && body.account, 100),
-    email: text(body && body.email, 100)
+    email: text(body && body.email, 100),
+    deleteTarget: text(body && body.deleteTarget, 20),
+    bugScreen: text(body && body.bugScreen, 80),
+    device: text(body && body.device, 40),
+    bugType: text(body && body.bugType, 40),
+    bugDetails: text(body && body.bugDetails, 2000),
+    bugSituation: text(body && body.bugSituation, 1200),
+    bugFrequency: text(body && body.bugFrequency, 20)
   };
   const isDelete = entry.type === "delete";
-  if(!CONTACT_TYPES.includes(entry.type) || !entry.message) return adminJson({ error: "invalid" }, 400);
-  if(isDelete && (!entry.name || !entry.login || !entry.email)) return adminJson({ error: "invalid" }, 400);
+  const isBug = entry.type === "bug";
+  if(!CONTACT_TYPES.includes(entry.type)) return adminJson({ error: "invalid" }, 400);
+  if(isBug){
+    if(!CONTACT_BUG_DEVICES.includes(entry.device) || !CONTACT_BUG_TYPES.includes(entry.bugType) || !entry.bugDetails || !entry.bugSituation || !CONTACT_BUG_FREQUENCIES.includes(entry.bugFrequency)) return adminJson({ error: "invalid" }, 400);
+    entry.message = entry.bugDetails;
+  }else if(!entry.message){
+    return adminJson({ error: "invalid" }, 400);
+  }
+  if(isDelete && (!CONTACT_DELETE_TARGETS.includes(entry.deleteTarget) || !entry.name || !entry.login || !entry.email)) return adminJson({ error: "invalid" }, 400);
   if(entry.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(entry.email)) return adminJson({ error: "invalid" }, 400);
 
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
@@ -3395,7 +3413,38 @@ async function handleAdmin(request, env){
     const res = await contactCall(env, { action, id: body.id });
     return new Response(await res.text(), { headers: corsHeaders() });
   }
-
+  if(body.action === "listGhosts"){
+    if(!env.GHOST_BANK) return adminJson({ error: "ghost_not_configured" }, 503);
+    const ghosts = [];
+    for(const mode of RANKING_MODES){
+      for(const level of RANKING_LEVELS){
+        const stub = env.GHOST_BANK.get(env.GHOST_BANK.idFromName(`${mode}:${level}`));
+        const res = await stub.fetch(new Request("https://internal/ghost", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "adminList" })
+        }));
+        const data = await res.json();
+        for(const entry of data.ghosts || []) ghosts.push({ ...entry, mode, level });
+      }
+    }
+    ghosts.sort((a, b) => b.ts - a.ts);
+    return adminJson({ ghosts });
+  }
+  if(body.action === "deleteGhost"){
+    const mode = String(body.mode || "");
+    const level = String(body.level || "");
+    const id = String(body.id || "");
+    if(!env.GHOST_BANK) return adminJson({ error: "ghost_not_configured" }, 503);
+    if(!isValidModeLevel(mode, level) || !/^[a-z0-9-]{8,40}$/i.test(id)) return adminJson({ error: "invalid" }, 400);
+    const stub = env.GHOST_BANK.get(env.GHOST_BANK.idFromName(`${mode}:${level}`));
+    const res = await stub.fetch(new Request("https://internal/ghost", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "adminDelete", id })
+    }));
+    return new Response(await res.text(), { status: res.status, headers: corsHeaders() });
+  }
   if(body.action === "listPasskeys"){
     const data = await adminAuthCall(authStub, { action: "listCredentials" });
     return new Response(JSON.stringify(data), { headers: corsHeaders() });
@@ -4027,6 +4076,19 @@ export class GhostBank {
     if(body.action === "submit") return this.submit(body);
     if(body.action === "list") return this.list(body);
     if(body.action === "pick") return this.pick(body);
+    if(body.action === "adminList"){
+      return this.json({ ghosts: this.allEntries().map(ghostPublicEntry).sort((a, b) => b.ts - a.ts) });
+    }
+    if(body.action === "adminDelete"){
+      const id = String(body.id || "");
+      const exists = this.allEntries().some(entry => entry.id === id);
+      if(!exists) return this.json({ error: "not_found" }, 404);
+      this.recent = this.recent.filter(entry => entry.id !== id);
+      this.top = this.top.filter(entry => entry.id !== id);
+      await this.state.storage.delete(`r:${id}`);
+      await this.state.storage.put({ recent: this.recent, top: this.top });
+      return this.json({ ok: true });
+    }
     return this.json({ error: "unknown action" }, 400);
   }
 }
