@@ -3257,6 +3257,101 @@ async function handlePasskeyAdmin(body, request, env, authStub){
   return null;
 }
 
+const CONTACT_MAX = 500;
+const CONTACT_PER_HOUR = 5;
+const CONTACT_TYPES = ["opinion", "bug", "delete", "other"];
+
+export class ContactBox {
+  constructor(state){
+    this.state = state;
+    this.hits = new Map();
+  }
+
+  async fetch(request){
+    const body = await request.json();
+    const storage = this.state.storage;
+
+    if(body.action === "add"){
+      const now = Date.now();
+      const recent = (this.hits.get(body.ip) || []).filter(t => now - t < 3600000);
+      if(recent.length >= CONTACT_PER_HOUR) return adminJson({ error: "too_many" }, 429);
+      recent.push(now);
+      this.hits.set(body.ip, recent);
+      const id = `c:${now}:${crypto.randomUUID()}`;
+      await storage.put(id, { id, time: now, ...body.entry });
+      const all = await storage.list({ prefix: "c:" });
+      if(all.size > CONTACT_MAX){
+        await storage.delete([...all.keys()].slice(0, Math.min(all.size - CONTACT_MAX, 128)));
+      }
+      return adminJson({ ok: true });
+    }
+
+    if(body.action === "list"){
+      const all = await storage.list({ prefix: "c:", reverse: true });
+      return adminJson({ contacts: [...all.values()] });
+    }
+
+    if(body.action === "delete"){
+      const id = String(body.id || "");
+      if(id.startsWith("c:")) await storage.delete(id);
+      return adminJson({ ok: true });
+    }
+
+    return adminJson({ error: "unknown action" }, 400);
+  }
+}
+
+function contactStub(env){
+  return env.CONTACT_BOX.get(env.CONTACT_BOX.idFromName("global"));
+}
+
+function contactCall(env, payload){
+  return contactStub(env).fetch(new Request("https://internal/contact", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  }));
+}
+
+async function handleContact(request, env){
+  if(request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders() });
+  if(request.method !== "POST") return adminJson({ error: "method_not_allowed" }, 405);
+  if(!env.CONTACT_BOX || !env.TURNSTILE_SECRET) return adminJson({ error: "not_configured" }, 500);
+
+  let body;
+  try{
+    body = await request.json();
+  }catch(e){
+    return adminJson({ error: "invalid" }, 400);
+  }
+
+  const text = (v, max) => String(v || "").trim().slice(0, max);
+  const entry = {
+    type: text(body && body.type, 10),
+    message: text(body && body.message, 2000),
+    name: text(body && body.name, 20),
+    login: text(body && body.login, 20),
+    account: text(body && body.account, 100),
+    email: text(body && body.email, 100)
+  };
+  const isDelete = entry.type === "delete";
+  if(!CONTACT_TYPES.includes(entry.type) || !entry.message) return adminJson({ error: "invalid" }, 400);
+  if(isDelete && (!entry.name || !entry.login || !entry.email)) return adminJson({ error: "invalid" }, 400);
+  if(entry.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(entry.email)) return adminJson({ error: "invalid" }, 400);
+
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const check = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ secret: env.TURNSTILE_SECRET, response: String(body.turnstile || ""), remoteip: ip })
+  });
+  const result = await check.json();
+  if(!result.success || result.action !== "contact") return adminJson({ error: "robot_check_failed" }, 403);
+
+  const res = await contactCall(env, { action: "add", ip, entry });
+  return new Response(res.body, { status: res.status, headers: corsHeaders() });
+}
+
 async function handleAdmin(request, env){
   if(request.method === "OPTIONS"){
     return new Response(null, { status: 204, headers: corsHeaders() });
@@ -3293,6 +3388,12 @@ async function handleAdmin(request, env){
   const verifyData = await verifyRes.json();
   if(!verifyData.valid){
     return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: corsHeaders() });
+  }
+
+  if(body.action === "listContacts" || body.action === "deleteContact"){
+    const action = body.action === "listContacts" ? "list" : "delete";
+    const res = await contactCall(env, { action, id: body.id });
+    return new Response(await res.text(), { headers: corsHeaders() });
   }
 
   if(body.action === "listPasskeys"){
@@ -4024,6 +4125,10 @@ async function route(request, env){
 
     if(url.pathname === "/auth"){
       return handleAuth(request, env);
+    }
+
+    if(url.pathname === "/contact"){
+      return handleContact(request, env);
     }
 
     if(url.pathname === "/playlog"){
