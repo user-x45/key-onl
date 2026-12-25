@@ -46,6 +46,10 @@ class_name = "Presence"
 name = "GHOST_BANK"
 class_name = "GhostBank"
 
+[[durable_objects.bindings]]
+name = "CONTACT_BOX"
+class_name = "ContactBox"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Lobby", "Match"]
@@ -85,6 +89,10 @@ new_sqlite_classes = ["Presence"]
 [[migrations]]
 tag = "v10"
 new_sqlite_classes = ["GhostBank"]
+
+[[migrations]]
+tag = "v11"
+new_sqlite_classes = ["ContactBox"]
 
 [ai]
 binding = "AI"
