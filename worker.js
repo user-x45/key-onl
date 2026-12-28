@@ -3364,6 +3364,15 @@ async function handleContact(request, env){
   return new Response(res.body, { status: res.status, headers: corsHeaders() });
 }
 
+function ghostAdminCall(env, mode, level, payload){
+  const stub = env.GHOST_BANK.get(env.GHOST_BANK.idFromName(`${mode}:${level}`));
+  return stub.fetch(new Request("https://internal/ghost", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  }));
+}
+
 async function handleAdmin(request, env){
   if(request.method === "OPTIONS"){
     return new Response(null, { status: 204, headers: corsHeaders() });
@@ -3408,16 +3417,18 @@ async function handleAdmin(request, env){
     return new Response(await res.text(), { headers: corsHeaders() });
   }
 
-  if(body.action === "deleteGhost"){
+  if(body.action === "listGhosts" || body.action === "deleteGhost"){
+    if(!isValidModeLevel(body.mode, body.level)) return adminJson({ error: "invalid" }, 400);
+    const action = body.action === "listGhosts" ? "adminList" : "removeById";
+    const res = await ghostAdminCall(env, body.mode, body.level, { action, id: body.id });
+    return new Response(await res.text(), { headers: corsHeaders() });
+  }
+
+  if(body.action === "deleteGhostByName"){
     let removed = 0;
     for(const mode of RANKING_MODES){
       for(const level of RANKING_LEVELS){
-        const stub = env.GHOST_BANK.get(env.GHOST_BANK.idFromName(`${mode}:${level}`));
-        const res = await stub.fetch(new Request("https://internal/ghost", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "removeByName", name: String(body.name || "") })
-        }));
+        const res = await ghostAdminCall(env, mode, level, { action: "removeByName", name: String(body.name || "") });
         removed += (await res.json()).removed || 0;
       }
     }
@@ -4041,25 +4052,45 @@ export class GhostBank {
     return this.json(await this.buildPick(entry, kind, false) || { ghost: null });
   }
 
+  async purge(entries, extraKeys){
+    const ids = new Set(entries.map(e => e.id));
+    this.recent = this.recent.filter(e => !ids.has(e.id));
+    this.top = this.top.filter(e => !ids.has(e.id));
+    const keys = [...entries.map(e => `r:${e.id}`), ...extraKeys];
+    for(let i = 0; i < keys.length; i += 128){
+      await this.state.storage.delete(keys.slice(i, i + 128));
+    }
+    await this.state.storage.put({ recent: this.recent, top: this.top });
+    return this.json({ removed: ids.size });
+  }
+
   async removeByName(name){
     const target = foldGhostName(name).trim();
     if(!target) return this.json({ removed: 0 });
     const matches = e => foldGhostName(e.name).trim() === target;
     const entries = this.allEntries().filter(matches);
-    const ids = new Set(entries.map(e => e.id));
-    const keys = entries.map(e => `r:${e.id}`);
-    const profiles = await this.state.storage.list({ prefix: "p:" });
     const players = new Set(entries.map(e => `p:${e.pk}`));
+    const profiles = await this.state.storage.list({ prefix: "p:" });
+    const keys = [];
     for(const [key, profile] of profiles){
       if(matches(profile) || players.has(key)) keys.push(key);
     }
-    this.recent = this.recent.filter(e => !ids.has(e.id));
-    this.top = this.top.filter(e => !ids.has(e.id));
-    for(let i = 0; i < keys.length; i += 128){
-      await this.state.storage.delete(keys.slice(i, i + 128));
-    }
-    await this.state.storage.put({ recent: this.recent, top: this.top });
-    return this.json({ removed: entries.length });
+    return this.purge(entries, keys);
+  }
+
+  async removeById(id){
+    const entry = this.allEntries().find(e => e.id === id);
+    if(!entry) return this.json({ removed: 0 });
+    const hasOther = this.allEntries().some(e => e.pk === entry.pk && e.id !== id);
+    return this.purge([entry], hasOther ? [] : [`p:${entry.pk}`]);
+  }
+
+  adminList(){
+    const entries = new Map(this.allEntries().map(e => [e.id, e]));
+    const ghosts = [...entries.values()]
+      .sort((a, b) => b.ts - a.ts)
+      .map(e => ({ id: e.id, name: e.name, score: e.score, miss: e.miss, ts: e.ts }));
+    return this.json({ ghosts });
   }
 
   async fetch(request){
@@ -4074,6 +4105,8 @@ export class GhostBank {
     }
     await this.load();
     if(body.action === "removeByName") return this.removeByName(body.name);
+    if(body.action === "removeById") return this.removeById(String(body.id || ""));
+    if(body.action === "adminList") return this.adminList();
     if(body.action === "submit") return this.submit(body);
     if(body.action === "list") return this.list(body);
     if(body.action === "pick") return this.pick(body);
