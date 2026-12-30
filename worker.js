@@ -858,26 +858,14 @@ function insertRankingScore(list, score, name, playerSub){
   const entry = playerSub ? { score, name, sub: playerSub } : { score, name };
   const next = others.slice();
   next.splice(pos, 0, entry);
-  const cleaned = dedupeRanking(next).slice(0, RANKING_MAX);
-  const index = cleaned.indexOf(entry);
-  return { list: cleaned, rank: index === -1 ? null : index + 1, changed: true };
+  return { list: next.slice(0, RANKING_MAX), rank: pos + 1, changed: true };
 }
 
 function dedupeRanking(list){
-  const best = new Map();
-  for(const s of list){
-    if(rankingPlayerKey(s) && s.name !== "GUEST"){
-      best.set(s.name, Math.max(s.score, best.has(s.name) ? best.get(s.name) : s.score));
-    }
-  }
   const seen = new Set();
   return list.filter(s => {
-    let key = rankingPlayerKey(s);
-    if(!key){
-      if(s.name === "GUEST") return true;
-      if(best.has(s.name) && best.get(s.name) >= s.score) return false;
-      key = `n:${s.name}`;
-    }
+    const key = rankingPlayerKey(s);
+    if(!key) return true;
     if(seen.has(key)) return false;
     seen.add(key);
     return true;
