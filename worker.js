@@ -960,6 +960,29 @@ export class Ranking {
     this.scores = dedupeRanking(list.map(entry => typeof entry === "object" && entry !== null ? entry : { score: entry, name: "GUEST" }));
   }
 
+  async renamePlayer(sub, name){
+    const apply = list => {
+      let changed = false;
+      for(const entry of list){
+        if(entry && entry.sub === sub && entry.name !== name){
+          entry.name = name;
+          changed = true;
+        }
+      }
+      return changed;
+    };
+    if(apply(this.scores)){
+      await this.state.storage.put("scores", this.scores);
+    }
+    for(const prefix of ["rankWeek:", "rankMonth:", "rankDay:", "monthScores:"]){
+      const stored = await this.state.storage.list({ prefix });
+      for(const [key, list] of stored){
+        if(Array.isArray(list) && apply(list)) await this.state.storage.put(key, list);
+      }
+    }
+    return this.jsonResponse({ ok: true });
+  }
+
   jsonResponse(data, status){
     return new Response(JSON.stringify(data), { status: status || 200, headers: corsHeaders() });
   }
@@ -1065,6 +1088,8 @@ export class Ranking {
         if(!internal){
           return this.jsonResponse({ error: "forbidden" }, 403);
         }
+
+        if(body.action === "rename") return this.renamePlayer(body.sub, body.name);
 
         if((body.action === "clear" || body.action === "delete") && body.period === "today" && !isTodayRankingActive()){
           return new Response(JSON.stringify({ top20: [] }), { headers: corsHeaders() });
@@ -2119,6 +2144,23 @@ async function verifyGithubAuthCode(code, redirectUri, env){
   return userData;
 }
 
+async function renameInRankings(env, sub, name, ghostKey){
+  const cleanName = sanitizeRankingName(name);
+  const calls = [];
+  for(const mode of RANKING_MODES){
+    for(const level of RANKING_LEVELS){
+      const stub = env.RANKING.get(env.RANKING.idFromName(`${mode}:${level}`));
+      calls.push(stub.fetch(new Request("https://internal/ranking", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rename", sub, name: cleanName })
+      })));
+      calls.push(ghostAdminCall(env, mode, level, { action: "rename", pk: ghostKey, name: cleanName }));
+    }
+  }
+  await Promise.allSettled(calls);
+}
+
 async function handleAuth(request, env){
   if(request.method === "OPTIONS"){
     return new Response(null, { status: 204, headers: corsHeaders() });
@@ -2276,6 +2318,14 @@ async function handleAuth(request, env){
     return new Response(await res.text(), { headers: corsHeaders() });
   }
 
+  if(body.action === "renameGuest"){
+    const rejected = await rejectIfNameNotAllowed(env, body.name);
+    if(rejected) return rejected;
+    const guestId = sanitizeGuestId(body.gid);
+    if(guestId) await renameInRankings(env, `g:${guestId}`, body.name, `g:${guestId}`);
+    return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
+  }
+
   if(body.action === "setName"){
     const rejected = await rejectIfNameNotAllowed(env, body.name);
     if(rejected) return rejected;
@@ -2284,7 +2334,12 @@ async function handleAuth(request, env){
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "setName", token: body.token, name: body.name })
     }));
-    return new Response(await res.text(), { headers: corsHeaders() });
+    const text = await res.text();
+    if(res.ok){
+      const session = await resolveUserSession(env, body.token);
+      if(session) await renameInRankings(env, session.sub, JSON.parse(text).name, `u:${session.sub}`);
+    }
+    return new Response(text, { headers: corsHeaders() });
   }
 
   if(body.action === "setAvatar"){
@@ -4078,6 +4133,22 @@ export class GhostBank {
     return this.purge(entries, keys);
   }
 
+  async renamePlayer(pk, name){
+    let changed = false;
+    for(const entry of this.allEntries()){
+      if(entry.pk === pk && entry.name !== name){
+        entry.name = name;
+        changed = true;
+      }
+    }
+    if(changed) await this.state.storage.put({ recent: this.recent, top: this.top });
+    const profile = await this.state.storage.get(`p:${pk}`);
+    if(profile && profile.name !== name){
+      await this.state.storage.put(`p:${pk}`, { ...profile, name });
+    }
+    return this.json({ ok: true });
+  }
+
   async removeById(id){
     const entry = this.allEntries().find(e => e.id === id);
     if(!entry) return this.json({ removed: 0 });
@@ -4105,6 +4176,7 @@ export class GhostBank {
     }
     await this.load();
     if(body.action === "removeByName") return this.removeByName(body.name);
+    if(body.action === "rename") return this.renamePlayer(String(body.pk || ""), String(body.name || ""));
     if(body.action === "removeById") return this.removeById(String(body.id || ""));
     if(body.action === "adminList") return this.adminList();
     if(body.action === "submit") return this.submit(body);
