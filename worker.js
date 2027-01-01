@@ -47,6 +47,7 @@ const MATCH_CHAT_COUNT = 6;
 const MATCH_CHAT_MIN_GAP_MS = 800;
 const MATCH_CHAT_MAX = 20;
 const MATCH_READY_FALLBACK_MS = 8000;
+const MATCH_SELECT_SECONDS = 15;
 const PLAY_RECORD_TYPES = ["solo", "online", "friend", "ghost"];
 const PLAY_RECORD_RESULTS = ["win", "lose", "draw"];
 
@@ -193,7 +194,8 @@ export class FriendRoom {
     this.state = state;
     this.env = env;
     this.host = null;
-    this.guest = null;
+    this.guests = [];
+    this.lastSize = 0;
     this.expiresAt = null;
     this.closed = false;
     this.matched = false;
@@ -205,12 +207,13 @@ export class FriendRoom {
         this.closed = stored.closed;
         this.matched = stored.matched === true;
         this.code = stored.code || null;
+        this.lastSize = stored.lastSize || 0;
       }
     });
   }
 
   async persist(){
-    await this.state.storage.put("room", { expiresAt: this.expiresAt, closed: this.closed, matched: this.matched, code: this.code });
+    await this.state.storage.put("room", { expiresAt: this.expiresAt, closed: this.closed, matched: this.matched, code: this.code, lastSize: this.lastSize });
   }
 
   async registerCode(mode, level, listing){
@@ -239,17 +242,33 @@ export class FriendRoom {
     }catch(e){}
   }
 
+  members(){
+    return (this.host ? [this.host] : []).concat(this.guests);
+  }
+
+  dropAll(type){
+    for(const m of this.members()){
+      try{
+        if(type) m.ws.send(JSON.stringify({ type }));
+        m.ws.close(1000, type || "closed");
+      }catch(e){}
+    }
+    this.host = null;
+    this.guests = [];
+  }
+
+  sendRoster(){
+    const list = this.members();
+    const players = list.map(m => ({ name: m.name }));
+    for(const m of list){
+      try{ m.ws.send(JSON.stringify({ type: "roster", players })); }catch(e){}
+    }
+  }
+
   async forceClose(){
     this.closed = true;
     await this.persist();
-    if(this.host){
-      try{ this.host.ws.close(1000, "closed"); }catch(e){}
-      this.host = null;
-    }
-    if(this.guest){
-      try{ this.guest.ws.close(1000, "closed"); }catch(e){}
-      this.guest = null;
-    }
+    this.dropAll(null);
     await this.unregisterCode();
   }
 
@@ -271,7 +290,7 @@ export class FriendRoom {
         return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
       }
       if(body.action === "status"){
-        const alive = !!this.host && !this.matched && !this.closed && this.expiresAt !== null && Date.now() < this.expiresAt;
+        const alive = !!this.host && this.guests.length < 3 && !this.matched && !this.closed && this.expiresAt !== null && Date.now() < this.expiresAt;
         return new Response(JSON.stringify({ alive }), { headers: corsHeaders() });
       }
       return new Response("bad request", { status: 400 });
@@ -279,19 +298,11 @@ export class FriendRoom {
 
     if(url.searchParams.get("leave") === "1"){
       const leaveRole = url.searchParams.get("role");
-      if(this.matched && !this.closed && (leaveRole === "host" || leaveRole === "guest")){
-        const other = leaveRole === "host" ? this.guest : this.host;
+      if(this.matched && !this.closed && (leaveRole === "host" || (leaveRole === "guest" && this.lastSize <= 2))){
         this.closed = true;
         await this.persist();
         await this.unregisterCode();
-        if(other){
-          try{
-            other.ws.send(JSON.stringify({ type: "left" }));
-            other.ws.close(1000, "left");
-          }catch(e){}
-        }
-        this.host = null;
-        this.guest = null;
+        this.dropAll("left");
       }
       return new Response(JSON.stringify({ ok: true }), { headers: corsHeaders() });
     }
@@ -340,65 +351,69 @@ export class FriendRoom {
   }
 
   handleSocket(ws, role, mode, level, name, avatar, title){
-    if(this[role]){
-      try{
-        this[role].ws.close(1000, "replaced");
-      }catch(e){}
+    const entry = { ws, mode, level, name, avatar, title };
+    if(role === "host"){
+      if(this.host){
+        try{ this.host.ws.close(1000, "replaced"); }catch(e){}
+      }
+      this.host = entry;
+    }else{
+      if(this.guests.length >= 3){
+        ws.send(JSON.stringify({ type: "full" }));
+        ws.close(1000, "full");
+        return;
+      }
+      this.guests.push(entry);
     }
 
-    const entry = { ws, mode, level, name, avatar, title };
-    this[role] = entry;
+    ws.addEventListener("message", (event) => {
+      if(this.host !== entry) return;
+      let msg;
+      try{ msg = JSON.parse(event.data); }catch(e){ return; }
+      if(msg && msg.type === "start") this.startRoom();
+    });
 
     ws.addEventListener("close", () => {
-      if(this[role] === entry){
-        this[role] = null;
-        if(role === "host" && !this.matched && !this.closed){
+      if(this.host === entry){
+        this.host = null;
+        if(!this.matched && !this.closed){
+          this.dropAll("left");
           this.forceClose();
         }
+      }else if(this.guests.includes(entry)){
+        this.guests = this.guests.filter(g => g !== entry);
+        this.sendRoster();
       }
     });
 
-    this.tryMatch();
+    this.sendRoster();
+    if(this.host && this.guests.length === 3) this.startRoom();
   }
 
-  async tryMatch(){
-    if(!this.host || !this.guest) return;
-    const host = this.host;
-    const guest = this.guest;
+  async startRoom(){
+    if(!this.host || this.guests.length === 0) return;
+    const list = this.members();
     this.host = null;
-    this.guest = null;
+    this.guests = [];
     this.matched = true;
+    this.lastSize = list.length;
     this.expiresAt = Date.now() + FRIEND_ROOM_TTL_MS;
     await this.persist();
     await this.state.storage.setAlarm(this.expiresAt);
     await this.unregisterCode();
     const matchId = crypto.randomUUID();
-    try{
-      host.ws.send(JSON.stringify({ type: "matched", matchId, role: "p1", opponentName: guest.name, opponentAvatar: guest.avatar, opponentTitle: guest.title, mode: host.mode, level: host.level }));
-      host.ws.close(1000, "matched");
-    }catch(e){}
-    try{
-      guest.ws.send(JSON.stringify({ type: "matched", matchId, role: "p2", opponentName: host.name, opponentAvatar: host.avatar, opponentTitle: host.title, mode: host.mode, level: host.level }));
-      guest.ws.close(1000, "matched");
-    }catch(e){}
+    const all = list.map((m, i) => ({ role: `p${i + 1}`, name: m.name, avatar: m.avatar, title: m.title }));
+    list.forEach((m, i) => {
+      try{
+        m.ws.send(JSON.stringify({ type: "matched", matchId, role: all[i].role, size: all.length, players: all.filter((p, j) => j !== i) }));
+        m.ws.close(1000, "matched");
+      }catch(e){}
+    });
   }
 
   async alarm(){
     this.closed = true;
-    if(this.host){
-      try{
-        this.host.ws.send(JSON.stringify({ type: "timeout" }));
-        this.host.ws.close(1000, "timeout");
-      }catch(e){}
-      this.host = null;
-    }
-    if(this.guest){
-      try{
-        this.guest.ws.send(JSON.stringify({ type: "timeout" }));
-        this.guest.ws.close(1000, "timeout");
-      }catch(e){}
-      this.guest = null;
-    }
+    this.dropAll("timeout");
     await this.unregisterCode();
     await this.state.storage.deleteAll();
   }
@@ -496,85 +511,94 @@ export class Match {
     this.state = state;
     this.env = env;
     this.players = {};
+    this.size = 0;
+    this.scores = {};
+    this.left = {};
+    this.ready = {};
+    this.picks = {};
+    this.chat = {};
     this.mode = "hiragana";
     this.level = "beginner";
     this.wordDeck = null;
-    this.scores = {
-      p1: { score: 0, miss: 0, finished: false },
-      p2: { score: 0, miss: 0, finished: false }
-    };
-    this.startedAt = 0;
-    this.ended = false;
-    this.waitTimeoutId = null;
-    this.ready = { p1: false, p2: false };
-    this.starting = false;
-    this.readyFallbackId = null;
-    this.chatState = {
-      p1: { count: 0, last: 0 },
-      p2: { count: 0, last: 0 }
-    };
+    this.phase = "waiting";
+    this.timer = null;
   }
 
-  tryStart(){
-    if(this.starting || this.ended) return;
-    if(!this.players.p1 || !this.players.p2) return;
-    this.starting = true;
-    if(this.readyFallbackId){
-      clearTimeout(this.readyFallbackId);
-      this.readyFallbackId = null;
+  active(){
+    return Object.keys(this.players).filter(r => !this.left[r]).sort();
+  }
+
+  send(role, data){
+    try{ this.players[role].send(JSON.stringify(data)); }catch(e){}
+  }
+
+  others(role, data){
+    for(const r of this.active()){
+      if(r !== role) this.send(r, data);
     }
-    this.startMatch();
+  }
+
+  setTimer(fn, ms){
+    clearTimeout(this.timer);
+    this.timer = setTimeout(fn, ms);
   }
 
   async fetch(request){
     const url = new URL(request.url);
     const role = url.searchParams.get("role");
-    if(request.headers.get("Upgrade") !== "websocket" || (role !== "p1" && role !== "p2")){
+    if(request.headers.get("Upgrade") !== "websocket" || !/^p[1-4]$/.test(role || "")){
       return new Response("bad request", { status: 400 });
     }
-    const mode = url.searchParams.get("mode");
-    const level = url.searchParams.get("level");
-    if(mode && RANKING_MODES.includes(mode) && !this.wordDeck) this.mode = mode;
-    if(level && RANKING_LEVELS.includes(level) && !this.wordDeck) this.level = level;
-    if(this.players[role]){
+    if(this.players[role] || (this.phase !== "waiting")){
       return new Response("role taken", { status: 409 });
     }
-
+    if(!this.size){
+      this.size = Math.min(4, Math.max(2, parseInt(url.searchParams.get("size"), 10) || 2));
+    }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
     this.players[role] = server;
+    this.scores[role] = { score: 0, miss: 0, finished: false };
+    this.chat[role] = { count: 0, last: 0 };
     this.attach(server, role);
 
-    if(this.players.p1 && this.players.p2){
-      if(this.waitTimeoutId){
-        clearTimeout(this.waitTimeoutId);
-        this.waitTimeoutId = null;
-      }
-      if(!this.starting && !this.readyFallbackId){
-        this.readyFallbackId = setTimeout(() => {
-          this.readyFallbackId = null;
-          this.tryStart();
-        }, MATCH_READY_FALLBACK_MS);
-      }
-    } else if(!this.waitTimeoutId){
-      this.waitTimeoutId = setTimeout(() => {
-        this.waitTimeoutId = null;
-        if(this.ended) return;
-        if(this.players.p1 && this.players.p2) return;
-        this.ended = true;
-        const waitingRole = this.players.p1 ? "p1" : "p2";
-        const waitingWs = this.players[waitingRole];
-        if(waitingWs){
-          try{
-            waitingWs.send(JSON.stringify({ type: "opponentLeft" }));
-            waitingWs.close(1000, "opponent-missing");
-          }catch(e){}
+    if(this.active().length >= this.size){
+      this.startSelect();
+    }else if(!this.timer){
+      this.setTimer(() => {
+        if(this.active().length >= 2){
+          this.startSelect();
+        }else{
+          this.phase = "ended";
+          for(const r of this.active()) this.send(r, { type: "opponentLeft" });
         }
       }, 10000);
     }
-
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  startSelect(){
+    if(this.phase !== "waiting") return;
+    this.phase = "select";
+    for(const r of this.active()) this.send(r, { type: "select", seconds: MATCH_SELECT_SECONDS });
+    this.setTimer(() => this.decide(), (MATCH_SELECT_SECONDS + 2) * 1000);
+  }
+
+  decide(){
+    if(this.phase !== "select") return;
+    this.phase = "reveal";
+    const roles = this.active();
+    const any = list => list[Math.floor(Math.random() * list.length)];
+    for(const r of roles){
+      if(!this.picks[r]) this.picks[r] = { mode: "random", level: "random" };
+    }
+    const chosen = any(roles);
+    const pick = this.picks[chosen];
+    this.mode = pick.mode === "random" ? any(RANKING_MODES) : pick.mode;
+    this.level = pick.level === "random" ? any(RANKING_LEVELS) : pick.level;
+    for(const r of roles) this.send(r, { type: "picked", picks: this.picks, chosen, mode: this.mode, level: this.level });
+    this.setTimer(() => this.startMatch(), MATCH_READY_FALLBACK_MS);
   }
 
   attach(ws, role){
@@ -582,76 +606,64 @@ export class Match {
       if(typeof event.data !== "string" || event.data.length > MATCH_MAX_MESSAGE_LENGTH) return;
       let msg;
       try{ msg = JSON.parse(event.data); }catch(e){ return; }
-      if(!msg || typeof msg !== "object") return;
-      if(this.ended) return;
+      if(!msg || typeof msg !== "object" || this.phase === "ended") return;
 
-      if(!this.startedAt){
-        if(msg.type === "ready"){
-          this.ready[role] = true;
-          if(this.ready.p1 && this.ready.p2) this.tryStart();
-        } else if(msg.type === "chat" && !this.starting){
-          const id = msg.id;
-          if(!Number.isInteger(id) || id < 0 || id >= MATCH_CHAT_COUNT) return;
-          const chat = this.chatState[role];
-          const now = Date.now();
-          if(chat.count >= MATCH_CHAT_MAX || now - chat.last < MATCH_CHAT_MIN_GAP_MS) return;
-          chat.count += 1;
-          chat.last = now;
-          const otherRole = role === "p1" ? "p2" : "p1";
-          if(this.players[otherRole]){
-            try{
-              this.players[otherRole].send(JSON.stringify({ type: "chat", id }));
-            }catch(e){}
-          }
+      if(msg.type === "chat"){
+        if(this.phase === "playing" || !Number.isInteger(msg.id) || msg.id < 0 || msg.id >= MATCH_CHAT_COUNT) return;
+        const chat = this.chat[role];
+        const now = Date.now();
+        if(chat.count >= MATCH_CHAT_MAX || now - chat.last < MATCH_CHAT_MIN_GAP_MS) return;
+        chat.count += 1;
+        chat.last = now;
+        this.others(role, { type: "chat", id: msg.id, role });
+      }else if(msg.type === "pick"){
+        if(this.phase !== "select") return;
+        const okMode = msg.mode === "random" || RANKING_MODES.includes(msg.mode);
+        const okLevel = msg.level === "random" || RANKING_LEVELS.includes(msg.level);
+        if(!okMode || !okLevel) return;
+        this.picks[role] = { mode: msg.mode, level: msg.level };
+        if(this.active().every(r => this.picks[r])) this.decide();
+      }else if(msg.type === "ready"){
+        if(this.phase !== "reveal") return;
+        this.ready[role] = true;
+        if(this.active().every(r => this.ready[r])) this.startMatch();
+      }else if(this.wordDeck && !this.scores[role].finished){
+        const state = this.scores[role];
+        if(msg.type === "progress"){
+          if(!Number.isInteger(msg.score) || msg.score < 0) return;
+          state.score = msg.score;
+          this.others(role, { type: "opponentProgress", role, score: state.score });
+        }else if(msg.type === "finished"){
+          state.miss = Number.isInteger(msg.miss) && msg.miss >= 0 ? msg.miss : 0;
+          state.finished = true;
+          this.maybeEnd(false);
         }
-        return;
-      }
-      if(!this.wordDeck) return;
-
-      const state = this.scores[role];
-      if(state.finished) return;
-
-      if(msg.type === "progress"){
-        if(!Number.isInteger(msg.score) || msg.score < 0) return;
-        state.score = msg.score;
-        const other = role === "p1" ? "p2" : "p1";
-        if(this.players[other]){
-          try{
-            this.players[other].send(JSON.stringify({ type: "opponentProgress", score: state.score }));
-          }catch(e){}
-        }
-      } else if(msg.type === "finished"){
-        const miss = msg.miss;
-        state.miss = Number.isInteger(miss) && miss >= 0 ? miss : 0;
-        state.finished = true;
-        this.maybeEnd(false);
       }
     });
 
     ws.addEventListener("close", () => {
-      if(this.ended) return;
-      const other = role === "p1" ? "p2" : "p1";
-      if(this.players[other]){
-        this.ended = true;
-        try{
-          this.players[other].send(JSON.stringify({ type: "opponentLeft" }));
-        }catch(e){}
+      if(this.phase === "ended") return;
+      this.left[role] = true;
+      const rest = this.active();
+      if(rest.length < 2 && !(this.phase === "waiting" && this.size > 2)){
+        this.phase = "ended";
+        clearTimeout(this.timer);
+        for(const r of rest) this.send(r, { type: "opponentLeft" });
+        return;
       }
+      this.others(role, { type: "playerLeft", role });
+      if(this.phase === "select" && rest.every(r => this.picks[r])) this.decide();
+      else if(this.phase === "reveal" && rest.every(r => this.ready[r])) this.startMatch();
+      else if(this.phase === "playing") this.maybeEnd(false);
     });
   }
 
   async startMatch(){
+    if(this.phase !== "reveal") return;
+    this.phase = "playing";
+    clearTimeout(this.timer);
     this.wordDeck = await pickDeck(this.mode, this.level);
-    this.startedAt = Date.now();
-    for(const role of ["p1", "p2"]){
-      try{
-        this.players[role].send(JSON.stringify({
-          type: "start",
-          wordDeck: this.wordDeck,
-          duration: 100
-        }));
-      }catch(e){}
-    }
+    for(const r of this.active()) this.send(r, { type: "start", wordDeck: this.wordDeck, duration: 100 });
     this.state.storage.setAlarm(Date.now() + 106000);
   }
 
@@ -660,34 +672,17 @@ export class Match {
   }
 
   maybeEnd(force){
-    if(this.ended) return;
-    const bothFinished = this.scores.p1.finished && this.scores.p2.finished;
-    if(!force && !bothFinished) return;
-    this.ended = true;
-
-    const p1 = this.scores.p1;
-    const p2 = this.scores.p2;
-    const resultFor = (me, opp) => (me.score > opp.score ? "win" : me.score < opp.score ? "lose" : "draw");
-
-    if(this.players.p1){
-      try{
-        this.players.p1.send(JSON.stringify({
-          type: "end",
-          you: { score: p1.score, miss: p1.miss },
-          opponent: { score: p2.score, miss: p2.miss },
-          result: resultFor(p1, p2)
-        }));
-      }catch(e){}
-    }
-    if(this.players.p2){
-      try{
-        this.players.p2.send(JSON.stringify({
-          type: "end",
-          you: { score: p2.score, miss: p2.miss },
-          opponent: { score: p1.score, miss: p1.miss },
-          result: resultFor(p2, p1)
-        }));
-      }catch(e){}
+    if(this.phase !== "playing") return;
+    const roles = this.active();
+    if(!force && !roles.every(r => this.scores[r].finished)) return;
+    this.phase = "ended";
+    const players = Object.keys(this.players).map(r => ({ role: r, score: this.scores[r].score, miss: this.scores[r].miss, left: !!this.left[r] }));
+    for(const r of roles){
+      const me = players.find(p => p.role === r);
+      const rivals = players.filter(p => p.role !== r && !p.left).sort((a, b) => b.score - a.score);
+      const best = rivals[0] || { score: 0, miss: 0 };
+      const result = me.score > best.score ? "win" : me.score < best.score ? "lose" : "draw";
+      this.send(r, { type: "end", you: me, opponent: best, players, result });
     }
   }
 }
@@ -4394,7 +4389,7 @@ async function route(request, env){
       if(!isValidModeLevel(mode, level)){
         return new Response("bad request", { status: 400 });
       }
-      const id = env.LOBBY.idFromName(`${mode}:${level}`);
+      const id = env.LOBBY.idFromName("all");
       const stub = env.LOBBY.get(id);
       return stub.fetch(request);
     }
